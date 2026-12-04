@@ -1,6 +1,10 @@
 #include <vector>
 #include <map>
 #include <unordered_set>
+#include <cstring>
+#include <cstdlib>
+
+#include "wrapper_private.h"
 
 #include "spirv_patcher.hpp"
 #include "wrapper_log.h"
@@ -123,4 +127,92 @@ patch_OpConstantComposite_to_OpSpecConstantComposite(uint32_t *pCode, uint32_t c
          
       offset += length;
    }
+}
+
+
+/* Remove the CullDistance capability and BuiltIn decoration.  The SPIR-V
+ * module is compacted in place; codeSize is expressed in bytes. */
+extern "C" void
+remove_CullDistance(uint32_t *pCode, size_t *codeSize)
+{
+   if (!pCode || !codeSize || *codeSize < 5 * sizeof(uint32_t) ||
+       (*codeSize % sizeof(uint32_t)) != 0)
+      return;
+
+   constexpr uint32_t OpCapability = 17;
+   constexpr uint32_t OpDecorate = 71;
+   constexpr uint32_t CapabilityCullDistance = 33;
+   constexpr uint32_t DecorationBuiltIn = 11;
+   constexpr uint32_t BuiltInCullDistance = 4;
+
+   const size_t word_count = *codeSize / sizeof(uint32_t);
+   std::vector<uint32_t> code(pCode, pCode + word_count);
+   std::vector<uint32_t> result;
+   result.reserve(word_count);
+   result.insert(result.end(), code.begin(), code.begin() + 5);
+
+   for (size_t offset = 5; offset < word_count;) {
+      const uint32_t instruction = code[offset];
+      const uint32_t length = instruction >> 16;
+      const uint32_t opcode = instruction & 0xffffu;
+      if (length == 0 || offset + length > word_count)
+         return; /* malformed input: leave it unchanged */
+
+      bool remove = false;
+      if (opcode == OpCapability && length >= 2)
+         remove = code[offset + 1] == CapabilityCullDistance;
+      else if (opcode == OpDecorate && length >= 4)
+         remove = code[offset + 2] == DecorationBuiltIn &&
+                  code[offset + 3] == BuiltInCullDistance;
+
+      if (!remove)
+         result.insert(result.end(), code.begin() + offset,
+                       code.begin() + offset + length);
+      offset += length;
+   }
+
+   *codeSize = result.size() * sizeof(uint32_t);
+   std::memcpy(pCode, result.data(), *codeSize);
+}
+
+extern "C" void
+remove_ClipDistance_CullDistance(uint32_t *pCode, size_t *codeSize)
+{
+   remove_ClipDistance(pCode, codeSize);
+   remove_CullDistance(pCode, codeSize);
+}
+
+/* ARM's proprietary Mali compiler needs the same two SPIR-V workarounds that
+ * were historically applied in wrapper_CreateShaderModule.  Keeping them in
+ * this shared function also covers temporary modules created by emulation. */
+extern "C" void
+wrapper_shader_driver_patch(const struct wrapper_device *device,
+                            uint32_t *code, size_t *size_bytes)
+{
+   static int no_remove_clip_distance = -1;
+   static int no_patch_const_composite = -1;
+
+   if (!device || !device->physical || !code || !size_bytes ||
+       *size_bytes < 5 * sizeof(uint32_t) ||
+       (*size_bytes % sizeof(uint32_t)) != 0)
+      return;
+
+   if (no_remove_clip_distance == -1) {
+      const char *value = std::getenv("WRAPPER_NO_REMOVE_CLIP_DISTANCE");
+      no_remove_clip_distance = value && std::atoi(value);
+   }
+   if (no_patch_const_composite == -1) {
+      const char *value = std::getenv("WRAPPER_NO_PATCH_OPCONSTCOMP");
+      no_patch_const_composite = value && std::atoi(value);
+   }
+
+   if (device->physical->driver_properties.driverID !=
+       VK_DRIVER_ID_ARM_PROPRIETARY)
+      return;
+
+   if (!no_patch_const_composite)
+      patch_OpConstantComposite_to_OpSpecConstantComposite(
+         code, (uint32_t)(*size_bytes / sizeof(uint32_t)));
+   if (!no_remove_clip_distance)
+      remove_ClipDistance(code, size_bytes);
 }

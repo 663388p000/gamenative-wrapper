@@ -104,6 +104,10 @@ struct wrapper_physical_device {
    struct vk_device_extension_table base_supported_extensions;
    struct vk_physical_device_dispatch_table dispatch_table;
    struct wrapper_emu emu;
+
+   /* Core-version and imageless-framebuffer compatibility paths. */
+   bool emulate_vulkan13;
+   bool emulate_imageless_framebuffer;
 };
 
 VK_DEFINE_HANDLE_CASTS(wrapper_physical_device, vk.base, VkPhysicalDevice,
@@ -126,12 +130,47 @@ struct wrapper_device {
    simple_mtx_t resource_mutex;
    struct list_head command_buffer_list;
    struct list_head device_memory_list;
+   struct list_head image_list;
+   struct list_head buffer_list;
+   struct list_head fence_list;
    struct hash_table_u64 *memory_table;   /* VkDeviceMemory -> wrapper_device_memory (AHB imports only) */
    uint32_t ahb_memory_count;             /* entries in memory_table (atomic) */
    struct wrapper_physical_device *physical;
    struct vk_device_dispatch_table dispatch_table;
 
+   /* Tracked Vulkan objects used by the wrapper's compatibility layers. */
+   struct hash_table_u64 *buffer_table;
+   struct hash_table_u64 *image_table;
+   struct hash_table_u64 *fence_table;
+   struct hash_table_u64 *image_view_table;
+   struct hash_table_u64 *imageless_fb_table;
+   struct hash_table_u64 *dynamic_pipeline_table;
+
+   /* vkResetQueryPool emulation queue and synchronization objects. */
+   VkQueue query_reset_queue;
+   VkCommandPool query_reset_pool;
+   VkCommandBuffer query_reset_cmd;
+   VkFence query_reset_fence;
+   uint32_t query_reset_queue_family;
+   uint32_t query_reset_queue_index;
+   bool query_reset_shared_queue;
+   simple_mtx_t query_reset_mutex;
+
    bool device_fault_enabled;
+   bool emulate_imageless_framebuffer;
+   bool emulate_null_descriptor;
+   bool emulate_push_descriptor;
+   uint32_t max_push_descriptors;
+   VkBuffer null_buffer;
+   VkDeviceMemory null_buffer_memory;
+   VkImage null_image;
+   VkDeviceMemory null_image_memory;
+   VkImageView null_image_view;
+   VkSampler null_sampler;
+   simple_mtx_t push_mutex;
+   struct hash_table_u64 *push_dsl_table;
+   struct hash_table_u64 *push_pl_table;
+   struct hash_table_u64 *push_template_table;
 
    /* feature emulation (wrapper_emu.c) */
    struct wrapper_emu emu;
@@ -150,6 +189,84 @@ struct wrapper_device {
 VK_DEFINE_HANDLE_CASTS(wrapper_device, vk.base, VkDevice,
                        VK_OBJECT_TYPE_DEVICE)
 
+/* Wrapper-side records for Vulkan handles whose metadata is needed by
+ * memory binding, image-view lowering, and fence/queue compatibility paths. */
+struct wrapper_buffer {
+   struct wrapper_device *device;
+   struct list_head link;
+   VkBuffer dispatch_handle;
+   VkDeviceSize size;
+   VkDeviceMemory memory;
+   VkDeviceSize offset;
+   VkExternalMemoryHandleTypeFlags handle_types;
+};
+
+struct wrapper_image {
+   struct wrapper_device *device;
+   struct list_head link;
+   VkImage dispatch_handle;
+   VkImageCreateInfo info;
+   VkExternalMemoryHandleTypeFlags handle_types;
+   bool is_emulated_bgra8;
+   bool is_wsi_image;
+};
+
+struct wrapper_fence {
+   struct wrapper_device *device;
+   struct list_head link;
+   VkFence dispatch_handle;
+};
+
+struct wrapper_image_view {
+   VkImageView handle;
+   VkImage image;
+   VkFormat format;
+   VkSampleCountFlagBits samples;
+};
+
+struct wrapper_imageless_framebuffer {
+   uint32_t attachment_count;
+   uint32_t width;
+   uint32_t height;
+   uint32_t layers;
+};
+
+struct wrapper_dynamic_render_object {
+   struct list_head link;
+   VkFramebuffer framebuffer;
+   VkRenderPass render_pass;
+};
+
+struct wrapper_dynamic_pipeline {
+   VkPipeline pipeline;
+   VkRenderPass render_pass;
+};
+
+struct wrapper_push_dsl {
+   bool is_push;
+   uint32_t size_count;
+   VkDescriptorPoolSize sizes[16];
+};
+
+struct wrapper_push_pl {
+   uint32_t set_layout_count;
+   VkDescriptorSetLayout *set_layouts;
+};
+
+struct wrapper_push_template {
+   bool is_push;
+   VkPipelineBindPoint bind_point;
+   VkPipelineLayout pipeline_layout;
+   uint32_t set;
+};
+
+struct wrapper_push_pool {
+   struct wrapper_push_pool *next;
+   VkDescriptorPool pool;
+   VkDescriptorSetLayout layout;
+   uint32_t remaining;
+};
+
 struct wrapper_command_buffer {
    struct vk_command_buffer vk;
 
@@ -157,6 +274,10 @@ struct wrapper_command_buffer {
    struct list_head link;
    VkCommandPool pool;
    VkCommandBuffer dispatch_handle;
+   struct list_head dynamic_render_objects;
+   struct wrapper_push_pool *push_pools;
+   VkFence fence;
+   bool dynamic_rendering_active;
 };
 
 VK_DEFINE_HANDLE_CASTS(wrapper_command_buffer, vk.base, VkCommandBuffer,

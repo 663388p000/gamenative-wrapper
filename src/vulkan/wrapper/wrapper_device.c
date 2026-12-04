@@ -39,7 +39,7 @@ const struct vk_device_extension_table wrapper_filter_extensions =
    .EXT_image_compression_control_swapchain = true,
 };
 
-struct wrapper_buffer *
+inline struct wrapper_buffer *
 get_wrapper_buffer_from_handle_locked(struct wrapper_device *device, VkBuffer buffer) {
    return _mesa_hash_table_u64_search(device->buffer_table, (uint64_t) buffer);
 }
@@ -53,7 +53,7 @@ get_wrapper_buffer_from_handle(struct wrapper_device *device, VkBuffer buffer) {
    return wb;
 }
 
-struct wrapper_image *
+inline struct wrapper_image *
 get_wrapper_image_from_handle_locked(struct wrapper_device *device, VkImage image) {
    return _mesa_hash_table_u64_search(device->image_table, (uint64_t) image);
 }
@@ -3579,8 +3579,25 @@ wrapper_CreateShaderModule(VkDevice _device,
    if (WRAPPER_LOG_LEVEL(shader))
       dump_shader_code(create_info.pCode, create_info.codeSize);
    
-   return device->dispatch_table.CreateShaderModule(
+   VkResult result = device->dispatch_table.CreateShaderModule(
       device->dispatch_handle, &create_info, pAllocator, pShaderModule);
+
+   if (result == VK_SUCCESS && wrapper_emu_wants_shaders(device))
+      wrapper_emu_add_shader(device, *pShaderModule,
+                             pCreateInfo->pCode, pCreateInfo->codeSize);
+
+   return result;
+}
+
+VKAPI_ATTR void VKAPI_CALL
+wrapper_DestroyShaderModule(VkDevice _device, VkShaderModule shaderModule,
+                            const VkAllocationCallbacks *pAllocator)
+{
+   VK_FROM_HANDLE(wrapper_device, device, _device);
+
+   wrapper_emu_remove_shader(device, shaderModule);
+   device->dispatch_table.DestroyShaderModule(device->dispatch_handle,
+                                               shaderModule, pAllocator);
 }						   						   
 
 static VkResult
@@ -3671,7 +3688,7 @@ wrapper_AllocateCommandBuffers(VkDevice _device,
 
 /* Append a line to the per-game diag file and mirror to logcat, when
  * WRAPPER_DIAG is set. Used for the copy-level texture log below. */
-static int
+int
 wrapper_diag_on(void)
 {
    static int on = -1;
@@ -3680,7 +3697,7 @@ wrapper_diag_on(void)
    return on;
 }
 
-static void
+void
 wrapper_diag_append(const char *fmt, ...)
 {
    if (!wrapper_diag_on())

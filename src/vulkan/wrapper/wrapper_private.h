@@ -276,7 +276,7 @@ struct wrapper_command_buffer {
    VkCommandBuffer dispatch_handle;
    struct list_head dynamic_render_objects;
    struct wrapper_push_pool *push_pools;
-   VkFence fence;
+   struct wrapper_fence *fence;
    bool dynamic_rendering_active;
 };
 
@@ -297,6 +297,21 @@ struct wrapper_device_memory {
    VkDeviceMemory dispatch_handle;
    const VkAllocationCallbacks *alloc;
 };
+
+
+/* Resource handle lookups shared by wrapper_device.c and wrapper_device_memory.c. */
+struct wrapper_buffer *
+get_wrapper_buffer_from_handle(struct wrapper_device *device, VkBuffer buffer);
+struct wrapper_buffer *
+get_wrapper_buffer_from_handle_locked(struct wrapper_device *device, VkBuffer buffer);
+struct wrapper_image *
+get_wrapper_image_from_handle(struct wrapper_device *device, VkImage image);
+struct wrapper_image *
+get_wrapper_image_from_handle_locked(struct wrapper_device *device, VkImage image);
+
+/* Initialized by the wrapper crash-diagnostics implementation. */
+void
+wrapper_crash_log_init(void);
 
 VkResult enumerate_physical_device(struct vk_instance *_instance);
 void destroy_physical_device(struct vk_physical_device *pdevice);

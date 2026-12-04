@@ -15,6 +15,19 @@
 #include "util/simple_mtx.h"
 #include "util/hash_table.h"
 
+/*
+ * Private WSI-to-wrapper hint used when Android's AHardwareBuffer path
+ * emulates BGRA8. Keep this declaration in the shared wrapper header because
+ * wsi_common_android.c is compiled as part of libvulkan_wsi.
+ */
+#ifndef VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_EMULATED_B8G8R8A8_CREATE_INFO_EXT
+#define VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_EMULATED_B8G8R8A8_CREATE_INFO_EXT ((VkStructureType)1000701234)
+typedef struct VkEmulatedB8G8R8A8CreateInfoExt {
+   VkStructureType sType;
+   const void *pNext;
+} VkEmulatedB8G8R8A8CreateInfoExt;
+#endif
+
 
 /* Limit advertised for emulated VK_KHR_push_descriptor. 32 is the common
  * hardware value and comfortably covers what vkd3d/DXVK push. */

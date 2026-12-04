@@ -489,6 +489,16 @@ wrapper_device_memory_destroy(struct wrapper_device_memory *mem) {
    vk_free2(&mem->device->vk.alloc, mem->alloc, mem);
 }
 
+/* Release every wrapper-side allocation record before the VkDevice is
+ * destroyed. The caller must hold device->resource_mutex. */
+void
+wrapper_device_memory_destroy_all(struct wrapper_device *device) {
+   list_for_each_entry_safe(struct wrapper_device_memory, mem,
+                            &device->device_memory_list, link) {
+      wrapper_device_memory_destroy(mem);
+   }
+}
+
 static struct wrapper_device_memory *
 wrapper_device_memory_from_handle(struct wrapper_device *device,
                                   VkDeviceMemory handle) {

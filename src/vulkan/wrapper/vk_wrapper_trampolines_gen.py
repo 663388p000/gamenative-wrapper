@@ -112,7 +112,13 @@ ${e.prefixed_name('wrapper_tramp')}(${e.decl_params()})
 {
   % if e.params[0].type == 'VkDevice':
     VK_FROM_HANDLE(wrapper_device, vk_device, ${e.params[0].name});
-    % if e.return_type == 'void':
+    % if e.name == 'CreateShaderModule':
+    return wrapper_CreateShaderModule(${e.call_params()});
+    % elif e.name == 'DestroyShaderModule':
+    wrapper_DestroyShaderModule(${e.call_params()});
+    % elif e.name == 'CreateGraphicsPipelines':
+    return wrapper_CreateGraphicsPipelines(${e.call_params()});
+    % elif e.return_type == 'void':
       % if len(e.params) > 1:
     vk_device->dispatch_table.${e.name}(vk_device->dispatch_handle, ${e.call_params(1)});
       % else:
@@ -126,6 +132,11 @@ ${e.prefixed_name('wrapper_tramp')}(${e.decl_params()})
       % endif
     % endif
   % elif e.params[0].type == 'VkCommandBuffer':
+    % if e.name == 'CmdDrawIndirect':
+    wrapper_CmdDrawIndirect(${e.call_params()});
+    % elif e.name == 'CmdDrawIndexedIndirect':
+    wrapper_CmdDrawIndexedIndirect(${e.call_params()});
+    % else:
     VK_FROM_HANDLE(wrapper_command_buffer, wcb, ${e.params[0].name});
     % if e.return_type == 'void':
       % if len(e.params) > 1:
@@ -139,6 +150,7 @@ ${e.prefixed_name('wrapper_tramp')}(${e.decl_params()})
       % else:
     return wcb->device->dispatch_table.${e.name}(wcb->dispatch_handle);
       % endif
+    % endif
     % endif
   % elif e.params[0].type == 'VkQueue':
     VK_FROM_HANDLE(wrapper_queue, wqueue, ${e.params[0].name});

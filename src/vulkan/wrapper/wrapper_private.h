@@ -20,6 +20,15 @@
  * hardware value and comfortably covers what vkd3d/DXVK push. */
 #define WRAPPER_MAX_PUSH_DESCRIPTORS 32
 
+/* Private pNext marker used by the Android WSI to request BGRA8 framebuffer
+ * emulation. Kept in the wrapper header because it is not a Vulkan registry
+ * structure. Value and layout match GameNative/mesa PR #6. */
+#define VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_EMULATED_B8G8R8A8_CREATE_INFO_EXT 1000701234
+typedef struct VkEmulatedB8G8R8A8CreateInfoExt {
+   VkStructureType sType;
+   const void *pNext;
+} VkEmulatedB8G8R8A8CreateInfoExt;
+
 extern const struct vk_instance_extension_table wrapper_instance_extensions;
 extern const struct vk_device_extension_table wrapper_wsi_extensions;
 extern const struct vk_device_extension_table wrapper_filter_extensions;
@@ -169,6 +178,11 @@ void destroy_physical_device(struct vk_physical_device *pdevice);
 void
 wrapper_setup_device_features(struct wrapper_physical_device *physical_device);
 
+/* Drops the wrapper's AHardwareBuffer references of every still-tracked
+ * allocation (device teardown). */
+void
+wrapper_device_memory_destroy_all(struct wrapper_device *device);
+
 /* Destroy one tracked AHardwareBuffer allocation record. */
 void
 wrapper_device_memory_destroy(struct wrapper_device_memory *mem);
@@ -182,9 +196,21 @@ wrapper_device_memory_create(struct wrapper_device *device,
                              const VkAllocationCallbacks *alloc,
                              struct wrapper_device_memory **out_mem);
 
-/* ---- tracked device-memory cleanup ---- */
+/* ---- persistent pipeline cache (wrapper_pipeline_cache.c) ---- */
+struct wrapper_pcache;
+
+struct wrapper_pcache *
+wrapper_pcache_create(struct wrapper_device *device);
+
 void
-wrapper_device_memory_destroy_all(struct wrapper_device *device);
+wrapper_pcache_destroy(struct wrapper_device *device);
+
+VkPipelineCache
+wrapper_pcache_handle(struct wrapper_device *device);
+
+void
+wrapper_pcache_note_created(struct wrapper_device *device, uint32_t count);
+
 
 VKAPI_ATTR VkResult VKAPI_CALL
 wrapper_CreateShaderModule(VkDevice device, const VkShaderModuleCreateInfo *pCreateInfo,

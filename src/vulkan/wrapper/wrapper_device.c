@@ -3890,10 +3890,7 @@ wrapper_DestroyDevice(VkDevice _device, const VkAllocationCallbacks* pAllocator)
                             &device->command_buffer_list, link) {
       wrapper_command_buffer_destroy(device, wcb);
    }
-   list_for_each_entry_safe(struct wrapper_device_memory, mem,
-                            &device->device_memory_list, link) {
-      wrapper_device_memory_destroy(mem);
-   }
+   wrapper_device_memory_destroy_all(device);
    
    simple_mtx_unlock(&device->resource_mutex);
    

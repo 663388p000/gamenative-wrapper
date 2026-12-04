@@ -738,35 +738,7 @@ wrapper_CmdSetPrimitiveTopology(VkCommandBuffer commandBuffer,
          wcb->dispatch_handle, primitiveTopology);
 }
 
-VKAPI_ATTR void VKAPI_CALL
-wrapper_CmdSetViewportWithCount(VkCommandBuffer commandBuffer,
-                                uint32_t viewportCount,
-                                const VkViewport *pViewports)
-{
-   VK_FROM_HANDLE(wrapper_command_buffer, wcb, commandBuffer);
-   if (wcb->device->dispatch_table.CmdSetViewportWithCount)
-      wcb->device->dispatch_table.CmdSetViewportWithCount(
-         wcb->dispatch_handle, viewportCount, pViewports);
-   else if (wrapper_lowers_core13(wcb->device) &&
-            wcb->device->dispatch_table.CmdSetViewportWithCountEXT)
-      wcb->device->dispatch_table.CmdSetViewportWithCountEXT(
-         wcb->dispatch_handle, viewportCount, pViewports);
-}
 
-VKAPI_ATTR void VKAPI_CALL
-wrapper_CmdSetScissorWithCount(VkCommandBuffer commandBuffer,
-                               uint32_t scissorCount,
-                               const VkRect2D *pScissors)
-{
-   VK_FROM_HANDLE(wrapper_command_buffer, wcb, commandBuffer);
-   if (wcb->device->dispatch_table.CmdSetScissorWithCount)
-      wcb->device->dispatch_table.CmdSetScissorWithCount(
-         wcb->dispatch_handle, scissorCount, pScissors);
-   else if (wrapper_lowers_core13(wcb->device) &&
-            wcb->device->dispatch_table.CmdSetScissorWithCountEXT)
-      wcb->device->dispatch_table.CmdSetScissorWithCountEXT(
-         wcb->dispatch_handle, scissorCount, pScissors);
-}
 
 VKAPI_ATTR void VKAPI_CALL
 wrapper_CmdSetDepthTestEnable(VkCommandBuffer commandBuffer,

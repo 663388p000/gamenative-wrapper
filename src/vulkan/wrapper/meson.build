@@ -68,6 +68,8 @@ wrapper_features = custom_target(
 wrapper_files = files(
   'wrapper_device.c',
   'wrapper_device_memory.c',
+  'wrapper_emu.c',
+  'wrapper_spirv_emu.cpp',
   'wrapper_instance.c',
   'graphicsenv_hook.cpp',
   'spirv_patcher.cpp',

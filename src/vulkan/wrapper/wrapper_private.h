@@ -407,8 +407,15 @@ void wrapper_emu_fixup_module(const struct wrapper_device *device,
                               uint32_t **words, size_t *bytes);
 
 /* Applies the driver-specific SPIR-V workarounds (shared with
- * wrapper_CreateShaderModule). */
+ * wrapper_CreateShaderModule). The implementation lives in C++ but is also
+ * called from the C wrapper, so it must use C language linkage. */
+#ifdef __cplusplus
+extern "C" {
+#endif
 void wrapper_shader_driver_patch(const struct wrapper_device *device,
                                  uint32_t *code, size_t *size_bytes);
+#ifdef __cplusplus
+}
+#endif
 
 #endif /* WRAPPER_PRIVATE_H */

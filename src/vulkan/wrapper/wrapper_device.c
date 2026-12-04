@@ -39,12 +39,12 @@ const struct vk_device_extension_table wrapper_filter_extensions =
    .EXT_image_compression_control_swapchain = true,
 };
 
-inline struct wrapper_buffer *
+struct wrapper_buffer *
 get_wrapper_buffer_from_handle_locked(struct wrapper_device *device, VkBuffer buffer) {
    return _mesa_hash_table_u64_search(device->buffer_table, (uint64_t) buffer);
 }
 
-static struct wrapper_buffer *
+struct wrapper_buffer *
 get_wrapper_buffer_from_handle(struct wrapper_device *device, VkBuffer buffer) {
    simple_mtx_lock(&device->resource_mutex);
    struct wrapper_buffer *wb = get_wrapper_buffer_from_handle_locked(device, buffer);
@@ -53,12 +53,12 @@ get_wrapper_buffer_from_handle(struct wrapper_device *device, VkBuffer buffer) {
    return wb;
 }
 
-inline struct wrapper_image *
+struct wrapper_image *
 get_wrapper_image_from_handle_locked(struct wrapper_device *device, VkImage image) {
    return _mesa_hash_table_u64_search(device->image_table, (uint64_t) image);
 }
 
-static struct wrapper_image *
+struct wrapper_image *
 get_wrapper_image_from_handle(struct wrapper_device *device, VkImage image) {   
    simple_mtx_lock(&device->resource_mutex);
    struct wrapper_image *wi = get_wrapper_image_from_handle_locked(device, image);
@@ -3671,7 +3671,7 @@ wrapper_AllocateCommandBuffers(VkDevice _device,
 
 /* Append a line to the per-game diag file and mirror to logcat, when
  * WRAPPER_DIAG is set. Used for the copy-level texture log below. */
-int
+static int
 wrapper_diag_on(void)
 {
    static int on = -1;
@@ -3680,7 +3680,7 @@ wrapper_diag_on(void)
    return on;
 }
 
-void
+static void
 wrapper_diag_append(const char *fmt, ...)
 {
    if (!wrapper_diag_on())

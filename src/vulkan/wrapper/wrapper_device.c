@@ -3688,7 +3688,7 @@ wrapper_AllocateCommandBuffers(VkDevice _device,
 
 /* Append a line to the per-game diag file and mirror to logcat, when
  * WRAPPER_DIAG is set. Used for the copy-level texture log below. */
-int
+static int
 wrapper_diag_on(void)
 {
    static int on = -1;
@@ -3697,7 +3697,7 @@ wrapper_diag_on(void)
    return on;
 }
 
-void
+static void
 wrapper_diag_append(const char *fmt, ...)
 {
    if (!wrapper_diag_on())

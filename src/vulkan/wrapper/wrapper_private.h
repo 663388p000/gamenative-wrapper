@@ -169,11 +169,6 @@ void destroy_physical_device(struct vk_physical_device *pdevice);
 void
 wrapper_setup_device_features(struct wrapper_physical_device *physical_device);
 
-/* Drops the wrapper's AHardwareBuffer references of every still-tracked
- * allocation (device teardown). */
-void
-wrapper_device_memory_destroy_all(struct wrapper_device *device);
-
 /* Destroy one tracked AHardwareBuffer allocation record. */
 void
 wrapper_device_memory_destroy(struct wrapper_device_memory *mem);
@@ -187,21 +182,9 @@ wrapper_device_memory_create(struct wrapper_device *device,
                              const VkAllocationCallbacks *alloc,
                              struct wrapper_device_memory **out_mem);
 
-/* ---- persistent pipeline cache (wrapper_pipeline_cache.c) ---- */
-struct wrapper_pcache;
-
-struct wrapper_pcache *
-wrapper_pcache_create(struct wrapper_device *device);
-
+/* ---- tracked device-memory cleanup ---- */
 void
-wrapper_pcache_destroy(struct wrapper_device *device);
-
-VkPipelineCache
-wrapper_pcache_handle(struct wrapper_device *device);
-
-void
-wrapper_pcache_note_created(struct wrapper_device *device, uint32_t count);
-
+wrapper_device_memory_destroy_all(struct wrapper_device *device);
 
 VKAPI_ATTR VkResult VKAPI_CALL
 wrapper_CreateShaderModule(VkDevice device, const VkShaderModuleCreateInfo *pCreateInfo,

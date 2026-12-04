@@ -88,6 +88,8 @@ struct wrapper_physical_device {
    struct vk_physical_device vk;
 
    bool is_vkd3d;
+   bool emulate_imageless_framebuffer;
+   bool emulate_vulkan13;
    int dma_heap_fd;
    char *resource_type;
    VkPhysicalDevice dispatch_handle;
@@ -122,23 +124,68 @@ struct wrapper_device {
    simple_mtx_t resource_mutex;
    struct list_head command_buffer_list;
    struct list_head device_memory_list;
-   struct hash_table_u64 *memory_table;   /* VkDeviceMemory -> wrapper_device_memory (AHB imports only) */
-   uint32_t ahb_memory_count;             /* entries in memory_table (atomic) */
+   struct list_head buffer_list;
+   struct list_head image_list;
+   struct list_head fence_list;
+   struct hash_table_u64 *memory_table;
+   struct hash_table_u64 *buffer_table;
+   struct hash_table_u64 *image_table;
+   struct hash_table_u64 *image_view_table;
+   struct hash_table_u64 *imageless_fb_table;
+   struct hash_table_u64 *dynamic_pipeline_table;
+   struct hash_table_u64 *fence_table;
+   uint32_t ahb_memory_count;
    struct wrapper_physical_device *physical;
    struct vk_device_dispatch_table dispatch_table;
 
    bool device_fault_enabled;
+   bool emulate_null_descriptor;
+   bool emulate_imageless_framebuffer;
+   bool emulate_push_descriptor;
+   bool emu_initialized;
+   uint32_t max_push_descriptors;
 
-   /* feature emulation (wrapper_emu.c) */
+   /* Private queue and command buffer used to emulate host query reset. */
+   simple_mtx_t query_reset_mutex;
+   VkCommandPool query_reset_pool;
+   VkCommandBuffer query_reset_cmd;
+   VkFence query_reset_fence;
+   VkQueue query_reset_queue;
+   uint32_t query_reset_queue_family;
+   uint32_t query_reset_queue_index;
+   bool query_reset_shared_queue;
+
+   /* Push-descriptor emulation state. */
+   simple_mtx_t push_mutex;
+   struct hash_table_u64 *push_dsl_table;
+   struct hash_table_u64 *push_pl_table;
+   struct hash_table_u64 *push_template_table;
+
+   VkBuffer null_buffer;
+   VkDeviceMemory null_buffer_memory;
+   VkImage null_image;
+   VkDeviceMemory null_image_memory;
+   VkImageView null_image_view;
+   VkSampler null_sampler;
+
+   /* BCn -> ASTC compute transcode state. */
+   simple_mtx_t bcn_gpu_mutex;
+   int bcn_gpu_state;
+   VkShaderModule bcn_shader;
+   VkDescriptorSetLayout bcn_set_layout;
+   VkPipelineLayout bcn_pipe_layout;
+   VkPipeline bcn_pipeline;
+   VkDeviceSize bcn_gpu_inflight;
+
+   /* Feature emulation (wrapper_emu.c). */
    struct wrapper_emu emu;
-   bool emu_depth_clip;                    /* VK_EXT_depth_clip_enable is enabled on the driver device */
-   bool emu_gs;                            /* geometryShader is enabled on the driver device (cull / wireframe) */
-   bool emu_gs_point_size;                 /* ... and a geometry shader may write PointSize */
-   simple_mtx_t shader_mutex;              /* guards shader_table / shader_list */
-   struct hash_table_u64 *shader_table;    /* VkShaderModule -> wrapper_emu_shader (only if emu needs SPIR-V) */
-   struct list_head shader_list;           /* the same entries, for teardown */
+   bool emu_depth_clip;
+   bool emu_gs;
+   bool emu_gs_point_size;
+   simple_mtx_t shader_mutex;
+   struct hash_table_u64 *shader_table;
+   struct list_head shader_list;
 
-   /* persistent pipeline cache shared by every pipeline the app creates without one */
    struct wrapper_pcache *pcache;
 };
 
@@ -151,7 +198,11 @@ struct wrapper_command_buffer {
    struct wrapper_device *device;
    struct list_head link;
    VkCommandPool pool;
+   struct wrapper_fence *fence;
    VkCommandBuffer dispatch_handle;
+   struct wrapper_push_pool *push_pools;
+   struct list_head dynamic_render_objects;
+   bool dynamic_rendering_active;
 };
 
 VK_DEFINE_HANDLE_CASTS(wrapper_command_buffer, vk.base, VkCommandBuffer,
@@ -170,6 +221,99 @@ struct wrapper_device_memory {
    size_t alloc_size;
    VkDeviceMemory dispatch_handle;
    const VkAllocationCallbacks *alloc;
+};
+
+
+/* Wrapper-side records for resources whose handles need metadata. */
+struct wrapper_buffer {
+   struct vk_buffer vk;
+   struct wrapper_device *device;
+   struct list_head link;
+   VkBuffer dispatch_handle;
+   VkDeviceSize size;
+   VkDeviceSize offset;
+   void *mapped_address;
+   int is_mapped;
+   VkDeviceMemory memory;
+   struct wrapper_command_buffer *wcb;
+   VkDescriptorPool desc_pool;
+   VkDeviceSize bcn_inflight;
+   VkExternalMemoryHandleTypeFlags handle_types;
+};
+
+struct wrapper_buffer *
+get_wrapper_buffer_from_handle_locked(struct wrapper_device *device, VkBuffer buffer);
+struct wrapper_buffer *
+get_wrapper_buffer_from_handle(struct wrapper_device *device, VkBuffer buffer);
+
+struct wrapper_image {
+   struct vk_image vk;
+   struct wrapper_device *device;
+   struct list_head link;
+   VkImage dispatch_handle;
+   VkImageCreateInfo info;
+   bool is_emulated_bgra8;
+   bool is_wsi_image;
+   VkExternalMemoryHandleTypeFlags handle_types;
+   uint32_t mip_drop;
+};
+
+struct wrapper_image *
+get_wrapper_image_from_handle_locked(struct wrapper_device *device, VkImage image);
+struct wrapper_image *
+get_wrapper_image_from_handle(struct wrapper_device *device, VkImage image);
+
+struct wrapper_fence {
+   struct vk_fence vk;
+   struct wrapper_device *device;
+   struct list_head link;
+   VkFence dispatch_handle;
+   struct list_head staging_buffers_list;
+};
+
+struct wrapper_push_pool {
+   struct wrapper_push_pool *next;
+   VkDescriptorPool pool;
+   VkDescriptorSetLayout layout;
+   uint32_t remaining;
+};
+
+struct wrapper_push_dsl {
+   bool is_push;
+   VkDescriptorPoolSize sizes[16];
+   uint32_t size_count;
+};
+struct wrapper_push_pl {
+   uint32_t set_layout_count;
+   VkDescriptorSetLayout *set_layouts;
+};
+struct wrapper_push_template {
+   bool is_push;
+   VkPipelineBindPoint bind_point;
+   VkPipelineLayout pipeline_layout;
+   uint32_t set;
+};
+
+struct wrapper_image_view {
+   VkImageView handle;
+   VkImage image;
+   VkFormat format;
+   VkSampleCountFlagBits samples;
+};
+struct wrapper_dynamic_pipeline {
+   VkPipeline pipeline;
+   VkRenderPass render_pass;
+};
+struct wrapper_dynamic_render_object {
+   struct list_head link;
+   VkRenderPass render_pass;
+   VkFramebuffer framebuffer;
+};
+struct wrapper_imageless_framebuffer {
+   uint32_t attachment_count;
+   uint32_t width;
+   uint32_t height;
+   uint32_t layers;
 };
 
 VkResult enumerate_physical_device(struct vk_instance *_instance);

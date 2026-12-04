@@ -44,7 +44,7 @@ get_wrapper_buffer_from_handle_locked(struct wrapper_device *device, VkBuffer bu
    return _mesa_hash_table_u64_search(device->buffer_table, (uint64_t) buffer);
 }
 
-struct wrapper_buffer *
+static struct wrapper_buffer *
 get_wrapper_buffer_from_handle(struct wrapper_device *device, VkBuffer buffer) {
    simple_mtx_lock(&device->resource_mutex);
    struct wrapper_buffer *wb = get_wrapper_buffer_from_handle_locked(device, buffer);
@@ -58,7 +58,7 @@ get_wrapper_image_from_handle_locked(struct wrapper_device *device, VkImage imag
    return _mesa_hash_table_u64_search(device->image_table, (uint64_t) image);
 }
 
-struct wrapper_image *
+static struct wrapper_image *
 get_wrapper_image_from_handle(struct wrapper_device *device, VkImage image) {   
    simple_mtx_lock(&device->resource_mutex);
    struct wrapper_image *wi = get_wrapper_image_from_handle_locked(device, image);

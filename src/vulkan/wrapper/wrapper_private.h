@@ -39,6 +39,11 @@ struct wrapper_instance {
 
    VkInstance dispatch_handle;
    struct vk_instance_dispatch_table dispatch_table;
+
+   /* Internal validation-log messenger of the driver instance (VK_NULL_HANDLE
+    * when none was created).  Per instance, not global: see
+    * create_debug_messenger() in wrapper_instance.c. */
+   VkDebugUtilsMessengerEXT debug_messenger;
 };
 
 VK_DEFINE_HANDLE_CASTS(wrapper_instance, vk.base, VkInstance,
@@ -208,9 +213,11 @@ struct wrapper_command_buffer {
 VK_DEFINE_HANDLE_CASTS(wrapper_command_buffer, vk.base, VkCommandBuffer,
                        VK_OBJECT_TYPE_COMMAND_BUFFER)
 
-/* Only allocations that import an AHardwareBuffer are tracked: the wrapper
- * keeps its own reference on the buffer until vkFreeMemory(). Everything else
- * is plain driver memory and has no wrapper-side record. */
+/* Record of an allocation made by the emulated VK_EXT_map_memory_placed path
+ * (wrapper_AllocateMemory in wrapper_device_memory.c): the wrapper owns the
+ * dma-buf / opaque fd or the AHardwareBuffer reference behind the memory until
+ * vkFreeMemory(). Every other allocation is plain driver memory and has no
+ * wrapper-side record.  `alloc` is the application's allocator, or NULL. */
 struct wrapper_device_memory {
    struct AHardwareBuffer *ahardware_buffer;
    struct wrapper_device *device;

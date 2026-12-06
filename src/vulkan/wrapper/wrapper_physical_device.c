@@ -75,9 +75,27 @@ get_driver_version(const uint32_t driverVersion)
 	minor = VK_API_VERSION_MINOR(driverVersion);
 	patch = VK_API_VERSION_PATCH(driverVersion);
 
-	asprintf(&driver_version, "%d.%d.%d", major, minor, patch);
+	if (asprintf(&driver_version, "%d.%d.%d", major, minor, patch) < 0)
+		return NULL;
 
 	return driver_version;
+}
+
+/* Rewrites a physical-device name in place as "Wrapper(<name>)"; `override`
+ * (WRAPPER_DEVICE_NAME), when set, replaces the driver's own name.
+ *
+ * The result is always truncated to fit.  The previous code strcpy()'d an
+ * asprintf() string back into the fixed 256-byte
+ * VkPhysicalDeviceProperties::deviceName -- a buffer overflow for a long name --
+ * and never freed that string, on every vkGetPhysicalDeviceProperties(2) call. */
+static void
+wrapper_prefix_device_name(char name[VK_MAX_PHYSICAL_DEVICE_NAME_SIZE],
+                           const char *override)
+{
+   char wrapped[VK_MAX_PHYSICAL_DEVICE_NAME_SIZE];
+
+   snprintf(wrapped, sizeof(wrapped), "Wrapper(%s)", override ? override : name);
+   memcpy(name, wrapped, sizeof(wrapped));
 }
 
 static VkResult
@@ -90,7 +108,9 @@ wrapper_setup_device_extensions(struct wrapper_physical_device *pdevice) {
    result = pdevice->dispatch_table.EnumerateDeviceExtensionProperties(
       pdevice->dispatch_handle, NULL, &pdevice_extension_count, pdevice_extensions);
 
-   if (result != VK_SUCCESS)
+   /* VK_INCOMPLETE only means the driver lists more extensions than the table
+    * has room for; the entries it did return are valid. */
+   if (result != VK_SUCCESS && result != VK_INCOMPLETE)
       return result;
 
    *exts = wrapper_device_extensions;
@@ -118,21 +138,58 @@ wrapper_setup_device_extensions(struct wrapper_physical_device *pdevice) {
    return VK_SUCCESS;
 }
 
+/* Strips leading and trailing white space in place; returns the first kept
+ * character. */
+static char *
+wrapper_trim(char *s)
+{
+   char *end;
+
+   while (*s == ' ' || *s == '\t' || *s == '\r' || *s == '\n')
+      s++;
+
+   end = s + strlen(s);
+   while (end > s && (end[-1] == ' ' || end[-1] == '\t' ||
+                      end[-1] == '\r' || end[-1] == '\n'))
+      *--end = '\0';
+
+   return s;
+}
+
 static void
 wrapper_apply_device_extension_blacklist(struct wrapper_physical_device *physical_device) {
-   char *blacklist = getenv("WRAPPER_EXTENSION_BLACKLIST");
+   const char *env = getenv("WRAPPER_EXTENSION_BLACKLIST");
+   char *blacklist;
+   char *saveptr = NULL;
+   char *extension;
+
+   if (!env)
+      return;
+
+   /* strtok() writes into the string it parses.  It used to be handed the
+    * getenv() string itself, so after the first physical device the variable
+    * had been cut down to its first entry and every later one (each retry of the
+    * game creates a new instance) got a shorter blacklist.  Work on a copy. */
+   blacklist = strdup(env);
    if (!blacklist)
       return;
-   char *extension = strtok(blacklist, ",");
-   while (extension != NULL) {
+
+   for (extension = strtok_r(blacklist, ",", &saveptr); extension != NULL;
+        extension = strtok_r(NULL, ",", &saveptr)) {
+      /* tolerate "VK_A, VK_B" */
+      extension = wrapper_trim(extension);
+
       for (int i = 0; i < VK_DEVICE_EXTENSION_COUNT; i++) {
-         if (strstr(extension, vk_device_extensions[i].extensionName)) {
+         /* Exact name.  A substring test blacklisted VK_KHR_swapchain whenever
+          * VK_KHR_swapchain_mutable_format was listed, and so on. */
+         if (strcmp(extension, vk_device_extensions[i].extensionName) == 0) {
             WRAPPER_LOG(info, "Blacklisting extension %s", extension);
             physical_device->vk.supported_extensions.extensions[i] = false;
          }
       }
-      extension = strtok(NULL, ",");
    }
+
+   free(blacklist);
 }
 
 static VKAPI_ATTR PFN_vkVoidFunction VKAPI_CALL
@@ -160,13 +217,21 @@ VkResult enumerate_physical_device(struct vk_instance *_instance)
       return result;
    }
 
-   physical_devices = malloc(physical_device_count * sizeof(VkPhysicalDevice));
+   /* malloc(0) may legitimately return NULL, so always ask for one entry; and
+    * a failed malloc used to be written through unchecked. */
+   physical_devices = malloc((physical_device_count ? physical_device_count : 1) *
+                             sizeof(VkPhysicalDevice));
+   if (!physical_devices)
+      return VK_ERROR_OUT_OF_HOST_MEMORY;
 
    result = instance->dispatch_table.EnumeratePhysicalDevices(
       instance->dispatch_handle, &physical_device_count, physical_devices);
       
-   if (result!= VK_SUCCESS) {
-      WRAPPER_LOG(error, "Failed to enumerate physical devices, res %d", result);	
+   /* VK_INCOMPLETE: another device appeared since the count query; the
+    * physical_device_count entries that were written are valid. */
+   if (result != VK_SUCCESS && result != VK_INCOMPLETE) {
+      WRAPPER_LOG(error, "Failed to enumerate physical devices, res %d", result);
+      free(physical_devices);
       return result;
    }
    
@@ -176,8 +241,10 @@ VkResult enumerate_physical_device(struct vk_instance *_instance)
 
       pdevice = vk_zalloc(&_instance->alloc, sizeof(*pdevice), 8,
                           VK_SYSTEM_ALLOCATION_SCOPE_INSTANCE);
-      if (!pdevice)
+      if (!pdevice) {
+         free(physical_devices);
          return VK_ERROR_OUT_OF_HOST_MEMORY;
+      }
 
       struct vk_physical_device_dispatch_table dispatch_table;
       vk_physical_device_dispatch_table_from_entrypoints(
@@ -193,6 +260,7 @@ VkResult enumerate_physical_device(struct vk_instance *_instance)
                                        &dispatch_table);
       if (result != VK_SUCCESS) {
          vk_free(&_instance->alloc, pdevice);
+         free(physical_devices);
          return result;
       }
 
@@ -210,7 +278,17 @@ VkResult enumerate_physical_device(struct vk_instance *_instance)
       if (wrapper_disable_present_wait == -1)
          wrapper_disable_present_wait = getenv("WRAPPER_DISABLE_PRESENT_WAIT") && atoi(getenv("WRAPPER_DISABLE_PRESENT_WAIT"));
 
-      wrapper_setup_device_extensions(pdevice);
+      /* Without the driver's extension list the device would be advertised with
+       * no extensions at all (not even VK_KHR_swapchain); fail the enumeration
+       * instead of silently carrying on. */
+      result = wrapper_setup_device_extensions(pdevice);
+      if (result != VK_SUCCESS) {
+         WRAPPER_LOG(error, "Failed to query device extensions, res %d", result);
+         vk_physical_device_finish(&pdevice->vk);
+         vk_free(&_instance->alloc, pdevice);
+         free(physical_devices);
+         return result;
+      }
       wrapper_apply_device_extension_blacklist(pdevice);
       wrapper_setup_device_features(pdevice);
 
@@ -261,6 +339,7 @@ VkResult enumerate_physical_device(struct vk_instance *_instance)
       if (result != VK_SUCCESS) {
          vk_physical_device_finish(&pdevice->vk);
          vk_free(&_instance->alloc, pdevice);
+         free(physical_devices);
          return result;
       }
       pdevice->vk.wsi_device = &pdevice->wsi_device;
@@ -293,7 +372,15 @@ VkResult enumerate_physical_device(struct vk_instance *_instance)
          pdevice->dispatch_handle, &pdevice->memory_properties);
 
      WRAPPER_LOG(info, "GPU Name: %s", pdevice->properties2.properties.deviceName);
-     WRAPPER_LOG(info, "Driver Version: %s", get_driver_version(pdevice->properties2.properties.driverVersion));
+      if (WRAPPER_LOG_LEVEL(info)) {
+         /* get_driver_version() returns a malloc()ed string; it used to be
+          * passed straight to the log and leaked (and could be NULL). */
+         char *driver_version_str =
+            get_driver_version(pdevice->properties2.properties.driverVersion);
+         WRAPPER_LOG(info, "Driver Version: %s",
+                     driver_version_str ? driver_version_str : "unknown");
+         free(driver_version_str);
+      }
 
       const char *app_name = instance->vk.app_info.app_name
          ? instance->vk.app_info.app_name : "wrapper";
@@ -433,8 +520,10 @@ if (wrapper_dmaheap_cached == -1)
          pdevice->dma_heap_fd = open("/dev/dma_heap/system-uncached", O_RDONLY | O_CLOEXEC);
          
       if (pdevice->dma_heap_fd < 0) {
-         WRAPPER_LOG("info", "dmabuf heap not found, falling back to /dev/ion");
-         pdevice->dma_heap_fd = open("/dev/ion", O_RDONLY);
+         /* WRAPPER_LOG() stringifies its first argument: the quoted "info" never
+          * matched a log level, so this message could not be switched on. */
+         WRAPPER_LOG(info, "dmabuf heap not found, falling back to /dev/ion");
+         pdevice->dma_heap_fd = open("/dev/ion", O_RDONLY | O_CLOEXEC);
       }
 
       char *wrapper_resource_type = getenv("WRAPPER_RESOURCE_TYPE");
@@ -447,6 +536,8 @@ if (wrapper_dmaheap_cached == -1)
 
       list_addtail(&pdevice->vk.link, &_instance->physical_devices.list);
    }
+
+   free(physical_devices);
 
    return VK_SUCCESS;
 }
@@ -529,7 +620,6 @@ VKAPI_ATTR void VKAPI_CALL
 wrapper_GetPhysicalDeviceProperties(VkPhysicalDevice physicalDevice,
                                     VkPhysicalDeviceProperties *pProperties)
 {
-   char *device_name;
    uint32_t device_id;
    uint32_t vendor_id;
    
@@ -541,9 +631,7 @@ wrapper_GetPhysicalDeviceProperties(VkPhysicalDevice physicalDevice,
    uint32_t api_version =
       wrapper_effective_api_version(pdevice, pProperties->apiVersion);
 
-   char *device_name_env = getenv("WRAPPER_DEVICE_NAME");
-   asprintf(&device_name, "Wrapper(%s)", (device_name_env) ? device_name_env : pProperties->deviceName);
-   strcpy(pProperties->deviceName, device_name);
+   wrapper_prefix_device_name(pProperties->deviceName, getenv("WRAPPER_DEVICE_NAME"));
 
    device_id = getenv("WRAPPER_DEVICE_ID") ? atoi(getenv("WRAPPER_DEVICE_ID")) : 0;
    vendor_id = getenv("WRAPPER_VENDOR_ID") ? atoi(getenv("WRAPPER_VENDOR_ID")) : 0;
@@ -595,8 +683,6 @@ wrapper_GetPhysicalDeviceProperties2(VkPhysicalDevice physicalDevice,
 {
    uint32_t device_id;
    uint32_t vendor_id;
-   char *device_name;
-   char *driver_info;
    uint32_t driver_id;
 
    VK_FROM_HANDLE(wrapper_physical_device, pdevice, physicalDevice);
@@ -610,9 +696,8 @@ wrapper_GetPhysicalDeviceProperties2(VkPhysicalDevice physicalDevice,
    const char *eng = pdevice->instance->vk.app_info.engine_name;
    bool is_d3d = eng && (strstr(eng, "DXVK") || strstr(eng, "vkd3d"));
 
-   char *device_name_env = getenv("WRAPPER_DEVICE_NAME");
-   asprintf(&device_name, "Wrapper(%s)", (device_name_env) ? device_name_env : pProperties->properties.deviceName);   
-   strcpy(pProperties->properties.deviceName, device_name);
+   wrapper_prefix_device_name(pProperties->properties.deviceName,
+                              getenv("WRAPPER_DEVICE_NAME"));
 
    device_id = getenv("WRAPPER_DEVICE_ID") ? atoi(getenv("WRAPPER_DEVICE_ID")) : 0;
    vendor_id = getenv("WRAPPER_VENDOR_ID") ? atoi(getenv("WRAPPER_VENDOR_ID")) : 0;
@@ -727,13 +812,12 @@ wrapper_GetPhysicalDeviceProperties2(VkPhysicalDevice physicalDevice,
          if (driver_id > 0)
          	vk12_prop->driverID = driver_id;
          
-         asprintf(&driver_info, "%d.%d.%d", 
+         snprintf(vk12_prop->driverInfo, sizeof(vk12_prop->driverInfo), "%u.%u.%u", 
             VK_VERSION_MAJOR(pProperties->properties.driverVersion),
             VK_VERSION_MINOR(pProperties->properties.driverVersion),
             VK_VERSION_PATCH(pProperties->properties.driverVersion));
          
-         strcpy(vk12_prop->driverInfo, driver_info);
-         strcpy(vk12_prop->driverName, "Wrapper driver");
+         snprintf(vk12_prop->driverName, sizeof(vk12_prop->driverName), "Wrapper driver");
 
          /* Vulkan12Properties folds in the descriptor-indexing limits. */
          if (is_d3d)

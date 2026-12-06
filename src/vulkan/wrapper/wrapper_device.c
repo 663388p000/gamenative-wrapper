@@ -78,6 +78,36 @@ get_wrapper_fence_from_handle(struct wrapper_device *device, VkFence fence) {
    return wf;
 }
 
+/* Append `name` to the list of extensions handed to the native vkCreateDevice
+ * unless it is already there.
+ *
+ * The list is built from several independent sources (what the application
+ * enabled, what the wrapper itself needs, VK_EXT_device_fault).  Several of them
+ * overlap -- Wine/DXVK enable VK_KHR_external_memory, VK_EXT_external_memory_host,
+ * VK_KHR_image_format_list... and the wrapper needs the same ones -- and
+ * a duplicated name is invalid usage
+ * (VUID-vkCreateDevice-ppEnabledExtensionNames-01840, reported by the
+ * validation layer for every device creation).
+ *
+ * `list` has VK_DEVICE_EXTENSION_COUNT slots.  Every name the wrapper can add is
+ * a distinct entry of the extension table, so a de-duplicated list always fits,
+ * but the bound is still checked instead of trusting that. */
+static void
+wrapper_ext_list_add(const char **list, uint32_t *count, const char *name)
+{
+   for (uint32_t i = 0; i < *count; i++) {
+      if (strcmp(list[i], name) == 0)
+         return;
+   }
+
+   if (*count >= VK_DEVICE_EXTENSION_COUNT) {
+      WRAPPER_LOG(error, "Device extension list is full, dropping %s", name);
+      return;
+   }
+
+   list[(*count)++] = name;
+}
+
 static void
 wrapper_filter_enabled_extensions(const struct wrapper_device *device,
                                   uint32_t *enable_extension_count,
@@ -96,8 +126,8 @@ wrapper_filter_enabled_extensions(const struct wrapper_device *device,
       if (wrapper_filter_extensions.extensions[idx])
          continue;
 
-      enable_extensions[(*enable_extension_count)++] =
-         vk_device_extensions[idx].extensionName;
+      wrapper_ext_list_add(enable_extensions, enable_extension_count,
+                           vk_device_extensions[idx].extensionName);
    }
 
    /* The app enabled one of the vertex_attribute_divisor aliases (both are
@@ -107,15 +137,15 @@ wrapper_filter_enabled_extensions(const struct wrapper_device *device,
    if (device->vk.enabled_extensions.EXT_vertex_attribute_divisor &&
        !device->vk.enabled_extensions.KHR_vertex_attribute_divisor &&
        device->physical->base_supported_extensions.KHR_vertex_attribute_divisor) {
-      enable_extensions[(*enable_extension_count)++] =
-         "VK_KHR_vertex_attribute_divisor";
+      wrapper_ext_list_add(enable_extensions, enable_extension_count,
+                           "VK_KHR_vertex_attribute_divisor");
    }
 
    if (device->vk.enabled_extensions.KHR_vertex_attribute_divisor &&
        !device->vk.enabled_extensions.EXT_vertex_attribute_divisor &&
        device->physical->base_supported_extensions.EXT_vertex_attribute_divisor) {
-      enable_extensions[(*enable_extension_count)++] =
-         "VK_EXT_vertex_attribute_divisor";
+      wrapper_ext_list_add(enable_extensions, enable_extension_count,
+                           "VK_EXT_vertex_attribute_divisor");
    }
 }
 
@@ -123,11 +153,16 @@ static inline void
 wrapper_append_required_extensions(const struct wrapper_device *device,
                                   uint32_t *count,
                                   const char **exts) {
+   /* Only names the *native* driver really lists may be forwarded: an extension
+    * that the wrapper merely advertises (faked) but the driver lacks would make
+    * vkCreateDevice fail with VK_ERROR_EXTENSION_NOT_PRESENT, and no amount of
+    * feature-stripping in the fallback path can fix that. */
 #define REQUIRED_EXTENSION(name) \
-   if (device->physical->vk.supported_extensions.name) { \
-      exts[(*count)++] = "VK_" #name; \
+   if (device->physical->vk.supported_extensions.name && \
+       device->physical->base_supported_extensions.name) { \
+      wrapper_ext_list_add(exts, count, "VK_" #name); \
    }
-   
+
    REQUIRED_EXTENSION(KHR_external_fence);
    REQUIRED_EXTENSION(KHR_external_semaphore);
    REQUIRED_EXTENSION(KHR_external_memory);
@@ -136,9 +171,9 @@ wrapper_append_required_extensions(const struct wrapper_device *device,
    REQUIRED_EXTENSION(KHR_external_memory_fd);
    REQUIRED_EXTENSION(KHR_dedicated_allocation);
    REQUIRED_EXTENSION(EXT_queue_family_foreign);
-   REQUIRED_EXTENSION(KHR_maintenance1)
-   REQUIRED_EXTENSION(KHR_maintenance2)
-   REQUIRED_EXTENSION(KHR_image_format_list)
+   REQUIRED_EXTENSION(KHR_maintenance1);
+   REQUIRED_EXTENSION(KHR_maintenance2);
+   REQUIRED_EXTENSION(KHR_image_format_list);
    REQUIRED_EXTENSION(KHR_swapchain);
    REQUIRED_EXTENSION(KHR_timeline_semaphore);
    /* Vulkan 1.3 promotes these extensions to core.  The wrapper advertises
@@ -148,11 +183,11 @@ wrapper_append_required_extensions(const struct wrapper_device *device,
    if (lower_core13 &&
        !device->vk.enabled_extensions.EXT_extended_dynamic_state &&
        device->physical->base_supported_extensions.EXT_extended_dynamic_state)
-      exts[(*count)++] = "VK_EXT_extended_dynamic_state";
+      wrapper_ext_list_add(exts, count, "VK_EXT_extended_dynamic_state");
    if (lower_core13 &&
        !device->vk.enabled_extensions.EXT_extended_dynamic_state2 &&
        device->physical->base_supported_extensions.EXT_extended_dynamic_state2)
-      exts[(*count)++] = "VK_EXT_extended_dynamic_state2";
+      wrapper_ext_list_add(exts, count, "VK_EXT_extended_dynamic_state2");
    REQUIRED_EXTENSION(EXT_external_memory_host);
    REQUIRED_EXTENSION(EXT_external_memory_dma_buf);
    REQUIRED_EXTENSION(EXT_image_drm_format_modifier);
@@ -189,11 +224,39 @@ static void process_pnext_chain(VkBaseInStructure *create_info, struct wrapper_p
              break;
           }
           case VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_ROBUSTNESS_2_FEATURES_EXT:
-             if (pdevice->base_supported_extensions.EXT_robustness2)
+             if (pdevice->base_supported_extensions.EXT_robustness2) {
+                /* wrapper_GetPhysicalDeviceFeatures2 reports robustness2 bits
+                 * the driver does not have (robustBufferAccess2 on Mali) so
+                 * DXVK/vkd3d accept the device.  Handing such a bit to the
+                 * native vkCreateDevice fails with VK_ERROR_FEATURE_NOT_PRESENT,
+                 * so forward only what the driver really supports; the rest is
+                 * emulated (nullDescriptor) or simply stays off. */
+                VkPhysicalDeviceRobustness2FeaturesEXT *r2 =
+                   (VkPhysicalDeviceRobustness2FeaturesEXT *)current;
+                r2->robustBufferAccess2 &= pdevice->base_supported_features.robustBufferAccess2;
+                r2->robustImageAccess2 &= pdevice->base_supported_features.robustImageAccess2;
+                r2->nullDescriptor &= pdevice->base_supported_features.nullDescriptor;
                 break;
+             }
              WRAPPER_LOG(info, "Unlinking VkPhysicalDeviceRobustness2FeaturesEXT from pNext chain");
              unlink_vk_struct(create_info, &current, &prev);
              continue;
+          case VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_EXTENDED_DYNAMIC_STATE_FEATURES_EXT:
+             /* Faked as supported for D3D engines, see the ARM block in
+              * enumerate_physical_device. */
+             ((VkPhysicalDeviceExtendedDynamicStateFeaturesEXT *)current)->extendedDynamicState &=
+                pdevice->base_supported_features.extendedDynamicState;
+             break;
+          case VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_EXTENDED_DYNAMIC_STATE_2_FEATURES_EXT: {
+             VkPhysicalDeviceExtendedDynamicState2FeaturesEXT *eds2 =
+                (VkPhysicalDeviceExtendedDynamicState2FeaturesEXT *)current;
+             eds2->extendedDynamicState2 &= pdevice->base_supported_features.extendedDynamicState2;
+             eds2->extendedDynamicState2LogicOp &=
+                pdevice->base_supported_features.extendedDynamicState2LogicOp;
+             eds2->extendedDynamicState2PatchControlPoints &=
+                pdevice->base_supported_features.extendedDynamicState2PatchControlPoints;
+             break;
+          }
           case VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_HOST_QUERY_RESET_FEATURES:
              if (pdevice->base_supported_features.hostQueryReset)
                 break;
@@ -224,9 +287,22 @@ static void process_pnext_chain(VkBaseInStructure *create_info, struct wrapper_p
              unlink_vk_struct(create_info, &current, &prev);
              continue;
           case VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VERTEX_ATTRIBUTE_DIVISOR_FEATURES_EXT:
-             if (pdevice->base_supported_extensions.EXT_vertex_attribute_divisor)
-                break;   /* base has EXT natively -- pass through unchanged */
-             if (pdevice->base_supported_extensions.KHR_vertex_attribute_divisor) {
+             if (pdevice->base_supported_extensions.EXT_vertex_attribute_divisor ||
+                 pdevice->base_supported_extensions.KHR_vertex_attribute_divisor) {
+                /* Both divisor bits are reported as supported to D3D engines
+                 * regardless of the driver (see wrapper_GetPhysicalDeviceFeatures2),
+                 * but the native vkCreateDevice rejects a feature it does not
+                 * have.  EXT and KHR share the same two members. */
+                VkPhysicalDeviceVertexAttributeDivisorFeaturesEXT *vad =
+                   (VkPhysicalDeviceVertexAttributeDivisorFeaturesEXT *)current;
+                vad->vertexAttributeInstanceRateDivisor &=
+                   pdevice->base_supported_features.vertexAttributeInstanceRateDivisor;
+                vad->vertexAttributeInstanceRateZeroDivisor &=
+                   pdevice->base_supported_features.vertexAttributeInstanceRateZeroDivisor;
+
+                if (pdevice->base_supported_extensions.EXT_vertex_attribute_divisor)
+                   break;   /* base has EXT natively -- pass through */
+
                 WRAPPER_LOG(info, "Aliasing VertexAttributeDivisorFeatures EXT->KHR in device pNext");
                 ((VkBaseOutStructure *)current)->sType =
                    VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VERTEX_ATTRIBUTE_DIVISOR_FEATURES_KHR;
@@ -542,8 +618,10 @@ wrapper_create_null_resources(struct wrapper_device *device)
                VK_BUFFER_USAGE_UNIFORM_TEXEL_BUFFER_BIT | VK_BUFFER_USAGE_STORAGE_TEXEL_BUFFER_BIT,
       .sharingMode = VK_SHARING_MODE_EXCLUSIVE,
    };
-   if (dt->CreateBuffer(dev, &bci, NULL, &device->null_buffer) != VK_SUCCESS)
+   if (dt->CreateBuffer(dev, &bci, NULL, &device->null_buffer) != VK_SUCCESS) {
+      device->null_buffer = VK_NULL_HANDLE;
       return;
+   }
    VkMemoryRequirements mr;
    dt->GetBufferMemoryRequirements(dev, device->null_buffer, &mr);
    uint32_t mt = UINT32_MAX;
@@ -555,8 +633,10 @@ wrapper_create_null_resources(struct wrapper_device *device)
       .sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO,
       .allocationSize = mr.size, .memoryTypeIndex = mt,
    };
-   if (dt->AllocateMemory(dev, &mai, NULL, &device->null_buffer_memory) != VK_SUCCESS)
+   if (dt->AllocateMemory(dev, &mai, NULL, &device->null_buffer_memory) != VK_SUCCESS) {
+      device->null_buffer_memory = VK_NULL_HANDLE;
       return;
+   }
    dt->BindBufferMemory(dev, device->null_buffer, device->null_buffer_memory, 0);
    void *ptr = NULL;
    if (dt->MapMemory(dev, device->null_buffer_memory, 0, VK_WHOLE_SIZE, 0, &ptr) == VK_SUCCESS) {
@@ -591,11 +671,50 @@ wrapper_create_null_resources(struct wrapper_device *device)
             .format = VK_FORMAT_R8G8B8A8_UNORM,
             .subresourceRange = { VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1 },
          };
-         dt->CreateImageView(dev, &vci, NULL, &device->null_image_view);
+         if (dt->CreateImageView(dev, &vci, NULL, &device->null_image_view) != VK_SUCCESS)
+            device->null_image_view = VK_NULL_HANDLE;
+      } else {
+         device->null_image_memory = VK_NULL_HANDLE;
       }
+   } else {
+      device->null_image = VK_NULL_HANDLE;
    }
    VkSamplerCreateInfo sci = { .sType = VK_STRUCTURE_TYPE_SAMPLER_CREATE_INFO };
-   dt->CreateSampler(dev, &sci, NULL, &device->null_sampler);
+   if (dt->CreateSampler(dev, &sci, NULL, &device->null_sampler) != VK_SUCCESS)
+      device->null_sampler = VK_NULL_HANDLE;
+}
+
+/* Releases everything wrapper_create_null_resources() made.  They were created
+ * through the driver dispatch table with no allocator, so they are released the
+ * same way, and before the driver device itself goes away.  They were never
+ * destroyed before, so every device that emulated nullDescriptor leaked a
+ * buffer, an image, a view, a sampler and two memory objects (reported by the
+ * validation layer at vkDestroyDevice). */
+static void
+wrapper_destroy_null_resources(struct wrapper_device *device)
+{
+   const struct vk_device_dispatch_table *dt = &device->dispatch_table;
+   VkDevice dev = device->dispatch_handle;
+
+   if (device->null_sampler != VK_NULL_HANDLE)
+      dt->DestroySampler(dev, device->null_sampler, NULL);
+   if (device->null_image_view != VK_NULL_HANDLE)
+      dt->DestroyImageView(dev, device->null_image_view, NULL);
+   if (device->null_image != VK_NULL_HANDLE)
+      dt->DestroyImage(dev, device->null_image, NULL);
+   if (device->null_image_memory != VK_NULL_HANDLE)
+      dt->FreeMemory(dev, device->null_image_memory, NULL);
+   if (device->null_buffer != VK_NULL_HANDLE)
+      dt->DestroyBuffer(dev, device->null_buffer, NULL);
+   if (device->null_buffer_memory != VK_NULL_HANDLE)
+      dt->FreeMemory(dev, device->null_buffer_memory, NULL);
+
+   device->null_sampler = VK_NULL_HANDLE;
+   device->null_image_view = VK_NULL_HANDLE;
+   device->null_image = VK_NULL_HANDLE;
+   device->null_image_memory = VK_NULL_HANDLE;
+   device->null_buffer = VK_NULL_HANDLE;
+   device->null_buffer_memory = VK_NULL_HANDLE;
 }
 
 VKAPI_ATTR void VKAPI_CALL
@@ -998,6 +1117,26 @@ wrapper_emit_diag(struct wrapper_physical_device *pdev,
      (pdev->vk.supported_extensions.EXT_robustness2 && !pdev->base_supported_extensions.EXT_robustness2) ? "YES" : "no");
    D("  vertex_attr_divisor EXT alias : %s\n",
      (pdev->vk.supported_extensions.EXT_vertex_attribute_divisor && !pdev->base_supported_extensions.EXT_vertex_attribute_divisor) ? "YES (aliased from KHR)" : "no");
+   /* The extension line above only says whether the *extension* is faked.  The
+    * features below are what the D3D layer is told it can enable although the
+    * driver does not have them; the wrapper masks them out before the native
+    * vkCreateDevice (see process_pnext_chain / DISABLE_FEATURE) and emulates
+    * what it can. */
+   D("  features advertised but missing natively (masked / emulated):\n");
+#define DIAG_FAKED(f) \
+   if (pdev->vk.supported_features.f && !pdev->base_supported_features.f) \
+      D("    %s\n", #f)
+   DIAG_FAKED(robustBufferAccess2);
+   DIAG_FAKED(nullDescriptor);
+   DIAG_FAKED(robustImageAccess2);
+   DIAG_FAKED(extendedDynamicState);
+   DIAG_FAKED(extendedDynamicState2);
+   DIAG_FAKED(dualSrcBlend);
+   DIAG_FAKED(multiDrawIndirect);
+   DIAG_FAKED(textureCompressionBC);
+   DIAG_FAKED(vertexAttributeInstanceRateDivisor);
+   DIAG_FAKED(vertexAttributeInstanceRateZeroDivisor);
+#undef DIAG_FAKED
    D("  format diag                   : wrapper-fmtdiag-1\n");
    D("  VK_EXT_device_fault report    : %s\n",
      !pdev->base_supported_extensions.EXT_device_fault ? "unsupported by base driver" :
@@ -1015,9 +1154,16 @@ wrapper_emit_diag(struct wrapper_physical_device *pdev,
    if (ci)
       for (uint32_t i = 0; i < ci->enabledExtensionCount; i++)
          D("    %s\n", ci->ppEnabledExtensionNames[i]);
-   D("NOTE: seeing this block means a VkDevice was created. If a game fails\n");
-   D("  and this block never appears, the D3D layer rejected caps BEFORE\n");
-   D("  device creation -- the VKD3D_DEBUG/DXVK logs will show which.\n");
+   if (result == VK_SUCCESS) {
+      D("NOTE: seeing this block with a VK_SUCCESS result means a VkDevice was\n");
+      D("  created. If a game fails and this block never appears, the D3D layer\n");
+      D("  rejected caps BEFORE device creation -- the VKD3D_DEBUG/DXVK logs\n");
+      D("  will show which.\n");
+   } else {
+      D("NOTE: the driver rejected vkCreateDevice even after the wrapper's\n");
+      D("  fallback attempts; see the [error] lines of the wrapper log\n");
+      D("  (WRAPPER_LOG_LEVEL=error) for the result of every attempt.\n");
+   }
    D("full diagnosis also needs (app-side): VKD3D_DEBUG=warn DXVK_LOG_LEVEL=info WINEDEBUG=+vulkan\n");
    D("====================================================\n");
 
@@ -1045,6 +1191,7 @@ wrapper_CreateDevice(VkPhysicalDevice physicalDevice,
       .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FAULT_FEATURES_EXT,
    };
    bool used_fallback_create = false;
+   VkPhysicalDeviceFeatures2 core_features_only;
    VkDeviceQueueCreateInfo *query_reset_queues = NULL;
    float *query_reset_priorities = NULL;
 
@@ -1112,7 +1259,8 @@ wrapper_CreateDevice(VkPhysicalDevice physicalDevice,
       physical_device->base_supported_extensions.EXT_device_fault;
 
    if (enable_device_fault)
-      wrapper_enable_extensions[wrapper_enable_extension_count++] = "VK_EXT_device_fault";
+      wrapper_ext_list_add(wrapper_enable_extensions, &wrapper_enable_extension_count,
+                           "VK_EXT_device_fault");
 
    wrapper_create_info.enabledExtensionCount = wrapper_enable_extension_count;
    wrapper_create_info.ppEnabledExtensionNames = wrapper_enable_extensions;
@@ -1184,13 +1332,47 @@ if (pdf2 && pdf2->features.f) { \
          pAllocator, &device->dispatch_handle);
 
    if (result != VK_SUCCESS) {
+      /* A failed vkCreateDevice leaves the output handle undefined.  Reset it:
+       * wrapper_DestroyDevice() decides whether a driver device exists by
+       * looking at it, and would otherwise call through a dispatch table that
+       * was never loaded. */
+      device->dispatch_handle = VK_NULL_HANDLE;
+      WRAPPER_LOG(error, "Driver vkCreateDevice failed, res %d", result);
+
       if (wrapper_safe_create_device) {
-         WRAPPER_LOG(info, "Forcing device creation with a NULL pNext chain");
-         wrapper_create_info.pNext = NULL;
+         /* First retry: keep the core features (they were already masked
+          * against what the driver supports above) and drop only the extension
+          * feature structs.  Retrying with an empty pNext chain straight away
+          * would also throw away every core feature the application asked for
+          * (samplerAnisotropy, geometryShader, fullDrawIndexUint32, ...) and
+          * give the game a device that silently lacks them. */
+         if (pdf2) {
+            core_features_only = *pdf2;
+            core_features_only.pNext = NULL;
+            wrapper_create_info.pNext = &core_features_only;
+         } else {
+            wrapper_create_info.pNext = NULL;
+         }
+         WRAPPER_LOG(error, "Retrying vkCreateDevice with %s",
+                     pdf2 ? "core features only" : "a NULL pNext chain");
          used_fallback_create = true;
          result = physical_device->dispatch_table.CreateDevice(
             physical_device->dispatch_handle, &wrapper_create_info,
                pAllocator, &device->dispatch_handle);
+         if (result != VK_SUCCESS)
+            device->dispatch_handle = VK_NULL_HANDLE;
+
+         /* Last resort: no feature structs at all. */
+         if (result != VK_SUCCESS && pdf2) {
+            WRAPPER_LOG(error, "Retrying vkCreateDevice with a NULL pNext chain (previous res %d)",
+                        result);
+            wrapper_create_info.pNext = NULL;
+            result = physical_device->dispatch_table.CreateDevice(
+               physical_device->dispatch_handle, &wrapper_create_info,
+                  pAllocator, &device->dispatch_handle);
+            if (result != VK_SUCCESS)
+               device->dispatch_handle = VK_NULL_HANDLE;
+         }
       }
       
       if (result != VK_SUCCESS) {
@@ -1355,6 +1537,9 @@ wrapper_CreateBuffer(VkDevice _device,
    if (!wb) {
       WRAPPER_LOG(error, "Failed to allocate wrapper_buffer");
       simple_mtx_unlock(&device->resource_mutex);
+      /* Do not leak the driver buffer: the caller never receives its handle. */
+      device->dispatch_table.DestroyBuffer(device->dispatch_handle, *pBuffer, pAllocator);
+      *pBuffer = VK_NULL_HANDLE;
       return VK_ERROR_OUT_OF_HOST_MEMORY;
    }
       
@@ -1390,9 +1575,12 @@ wrapper_BindBufferMemory(VkDevice _device,
 
    struct wrapper_buffer *wb = get_wrapper_buffer_from_handle(device, buffer);
    if (wb == NULL) {
-      WRAPPER_LOG(error, "Failed to query wrapper_buffer");
-      simple_mtx_unlock(&device->resource_mutex);
-      return VK_ERROR_INITIALIZATION_FAILED;
+      /* The driver bind already succeeded and nothing is waiting for the
+       * record, so report success exactly like wrapper_BindBufferMemory2 does.
+       * This path used to call simple_mtx_unlock() without holding the lock,
+       * which released resource_mutex under any other thread that owned it. */
+      WRAPPER_LOG(info, "Bound memory to a buffer the wrapper does not track");
+      return VK_SUCCESS;
    }
 
    wb->memory = memory;
@@ -1461,6 +1649,86 @@ wrapper_image_destroy(struct wrapper_device *device,
    vk_object_free(&device->vk, &device->vk.alloc, wi);
 }
 
+/* External handle types that describe application-owned *host* memory rather
+ * than a driver allocation that can be exported. */
+#define WRAPPER_HOST_MEMORY_HANDLE_TYPES \
+   (VK_EXTERNAL_MEMORY_HANDLE_TYPE_HOST_ALLOCATION_BIT_EXT | \
+    VK_EXTERNAL_MEMORY_HANDLE_TYPE_HOST_MAPPED_FOREIGN_MEMORY_BIT_EXT)
+
+/* Returns the subset of `requested` that the native driver accepts in
+ * VkExternalMemoryImageCreateInfo::handleTypes for the image described by `ci`
+ * (VUID-VkImageCreateInfo-pNext-00990).
+ *
+ * Only the host-memory handle types are checked: they are the ones that are
+ * routinely requested for images by Wine's host-pointer path but are not
+ * supported for images by the driver.  Every other handle type (dma-buf,
+ * AHardwareBuffer, opaque fd -- the wrapper's own WSI and export paths) is passed
+ * through exactly as before, so working flows cannot regress. */
+static VkExternalMemoryHandleTypeFlags
+wrapper_filter_image_handle_types(struct wrapper_device *device,
+                                  const VkImageCreateInfo *ci,
+                                  VkExternalMemoryHandleTypeFlags requested)
+{
+   VkExternalMemoryHandleTypeFlags pending = requested & WRAPPER_HOST_MEMORY_HANDLE_TYPES;
+   VkExternalMemoryHandleTypeFlags kept = requested & ~WRAPPER_HOST_MEMORY_HANDLE_TYPES;
+   static bool logged_drop = false;
+
+   if (!pending)
+      return requested;
+
+   struct wrapper_physical_device *physical = device->physical;
+
+   /* A DRM-format-modifier image is a dma-buf image by definition; a host
+    * allocation can never back it (and the query below would need a modifier). */
+   if (ci->tiling != VK_IMAGE_TILING_DRM_FORMAT_MODIFIER_EXT) {
+      for (; pending; pending &= pending - 1) {
+         const VkExternalMemoryHandleTypeFlags type = pending & (0u - pending);
+
+         VkPhysicalDeviceExternalImageFormatInfo external_info = {
+            .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_EXTERNAL_IMAGE_FORMAT_INFO,
+            .handleType = (VkExternalMemoryHandleTypeFlagBits)type,
+         };
+         VkPhysicalDeviceImageFormatInfo2 format_info = {
+            .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_IMAGE_FORMAT_INFO_2,
+            .pNext = &external_info,
+            .format = ci->format,
+            .type = ci->imageType,
+            .tiling = ci->tiling,
+            .usage = ci->usage,
+            .flags = ci->flags,
+         };
+         VkExternalImageFormatProperties external_props = {
+            .sType = VK_STRUCTURE_TYPE_EXTERNAL_IMAGE_FORMAT_PROPERTIES,
+         };
+         VkImageFormatProperties2 format_props = {
+            .sType = VK_STRUCTURE_TYPE_IMAGE_FORMAT_PROPERTIES_2,
+            .pNext = &external_props,
+         };
+
+         /* No query entrypoint means no proof of support: treat as unsupported. */
+         VkResult res = VK_ERROR_FEATURE_NOT_PRESENT;
+         if (physical->dispatch_table.GetPhysicalDeviceImageFormatProperties2)
+            res = physical->dispatch_table.GetPhysicalDeviceImageFormatProperties2(
+               physical->dispatch_handle, &format_info, &format_props);
+
+         if (res == VK_SUCCESS &&
+             (external_props.externalMemoryProperties.compatibleHandleTypes & type))
+            kept |= type;
+      }
+   }
+
+   /* Log once; image creation runs on several threads. */
+   if (kept != requested && !__atomic_exchange_n(&logged_drop, true, __ATOMIC_RELAXED)) {
+      WRAPPER_LOG(info,
+                  "Dropping external memory handle types 0x%x for images the driver cannot import them for "
+                  "(first seen: format %d, type %d, tiling %d, usage 0x%x)",
+                  (unsigned)(requested & ~kept), (int)ci->format, (int)ci->imageType,
+                  (int)ci->tiling, (unsigned)ci->usage);
+   }
+
+   return kept;
+}
+
 VKAPI_ATTR VkResult VKAPI_CALL
 wrapper_CreateImage(VkDevice _device,
 					const VkImageCreateInfo *pCreateInfo,
@@ -1492,10 +1760,28 @@ wrapper_CreateImage(VkDevice _device,
       is_wsi_image = true;
    }
 
+   /* Drop external handle types the native driver cannot create this image
+    * with.  Wine's host-pointer memory path (used when VK_EXT_map_memory_placed
+    * is disabled, WRAPPER_DISABLE_PLACED=1) tags images with
+    * VK_EXTERNAL_MEMORY_HANDLE_TYPE_HOST_ALLOCATION_BIT_EXT, which Mali does not
+    * support for images.  Forwarding it makes vkCreateImage fail with
+    * VK_ERROR_INVALID_DRM_FORMAT_MODIFIER_PLANE_LAYOUT_EXT
+    * (VUID-VkImageCreateInfo-pNext-00990), which in turn made DXVK fail to
+    * create its dummy 1D R32_UINT image and abort device creation. */
    const VkExternalMemoryImageCreateInfo *ext_info =
       vk_find_struct_const(pCreateInfo->pNext, EXTERNAL_MEMORY_IMAGE_CREATE_INFO);
+   VkExternalMemoryImageCreateInfo *patched_ext_info = NULL;
+   VkExternalMemoryHandleTypeFlags requested_handle_types = 0;
    if (ext_info) {
-      handle_types = ext_info->handleTypes;
+      requested_handle_types = ext_info->handleTypes;
+      handle_types = wrapper_filter_image_handle_types(device, pCreateInfo,
+                                                       requested_handle_types);
+      if (handle_types != requested_handle_types) {
+         /* The structure is the caller's (const) and is only read during the
+          * call below, so patch it in place and put it back afterwards. */
+         patched_ext_info = (VkExternalMemoryImageCreateInfo *)ext_info;
+         patched_ext_info->handleTypes = handle_types;
+      }
    }
 
    /* Copy after the unlink above: when the emulated-bgra8 struct is the
@@ -1506,19 +1792,26 @@ wrapper_CreateImage(VkDevice _device,
 
    res = device->dispatch_table.CreateImage(device->dispatch_handle,
       &create_info, pAllocator, pImage);
-if (res != VK_SUCCESS) {
-      WRAPPER_LOG(error, "Failed to create image, res %d", res);
+
+   if (patched_ext_info)
+      patched_ext_info->handleTypes = requested_handle_types;
+
+   if (res != VK_SUCCESS) {
+      WRAPPER_LOG(error, "Failed to create image, res %d (format %d, type %d, tiling %d, usage 0x%x, handle types 0x%x)",
+                  res, (int)pCreateInfo->format, (int)pCreateInfo->imageType,
+                  (int)pCreateInfo->tiling, (unsigned)pCreateInfo->usage,
+                  (unsigned)handle_types);
       return res;
    }
-
-   simple_mtx_lock(&device->resource_mutex);
 
    struct wrapper_image *wi = vk_object_zalloc(&device->vk,
       &device->vk.alloc, sizeof(struct wrapper_image), VK_OBJECT_TYPE_IMAGE);
 
    if (!wi) {
       WRAPPER_LOG(error, "Failed to allocate wrapper_image");
-      simple_mtx_unlock(&device->resource_mutex);
+      /* Do not leak the driver image: the caller never receives its handle. */
+      device->dispatch_table.DestroyImage(device->dispatch_handle, *pImage, pAllocator);
+      *pImage = VK_NULL_HANDLE;
       return VK_ERROR_OUT_OF_HOST_MEMORY;
    }
 
@@ -1528,10 +1821,13 @@ if (res != VK_SUCCESS) {
    wi->is_emulated_bgra8 = is_emulated_bgra8;
    wi->is_wsi_image = is_wsi_image;
    wi->handle_types = handle_types;
-list_add(&wi->link, &device->image_list);
+
+   simple_mtx_lock(&device->resource_mutex);
+   list_add(&wi->link, &device->image_list);
    _mesa_hash_table_u64_insert(device->image_table, (uint64_t)wi->dispatch_handle, wi);
-simple_mtx_unlock(&device->resource_mutex);
-return VK_SUCCESS;
+   simple_mtx_unlock(&device->resource_mutex);
+
+   return VK_SUCCESS;
 }
 
 static void
@@ -3926,9 +4222,43 @@ wrapper_DestroyDevice(VkDevice _device, const VkAllocationCallbacks* pAllocator)
       vk_queue_finish(queue);
       vk_free2(&device->vk.alloc, pAllocator, queue);
    }
+   /* Every tracked buffer, image and fence is gone now, so the lookup tables
+    * (which were never freed) can go too. */
+   _mesa_hash_table_u64_destroy(device->buffer_table);
+   _mesa_hash_table_u64_destroy(device->image_table);
+   _mesa_hash_table_u64_destroy(device->fence_table);
+   device->buffer_table = NULL;
+   device->image_table = NULL;
+   device->fence_table = NULL;
+
    if (device->dispatch_handle != VK_NULL_HANDLE) {
-      device->dispatch_table.DestroyDevice(device->
-         dispatch_handle, pAllocator);
+      /* Objects the wrapper made for itself must be released while the driver
+       * device is still alive (VUID-vkDestroyDevice-device-05137). */
+      wrapper_destroy_null_resources(device);
+
+      /* Optional BCn -> ASTC compute transcoder state (members declared in
+       * wrapper_private.h).  Nothing in this source tree creates it, but a build
+       * that does must not leak it: the validation layer reported a VkPipeline,
+       * a VkPipelineLayout and a VkDescriptorSetLayout still alive at
+       * vkDestroyDevice. */
+      if (device->bcn_pipeline != VK_NULL_HANDLE)
+         device->dispatch_table.DestroyPipeline(device->dispatch_handle,
+                                                device->bcn_pipeline, NULL);
+      if (device->bcn_pipe_layout != VK_NULL_HANDLE)
+         device->dispatch_table.DestroyPipelineLayout(device->dispatch_handle,
+                                                      device->bcn_pipe_layout, NULL);
+      if (device->bcn_set_layout != VK_NULL_HANDLE)
+         device->dispatch_table.DestroyDescriptorSetLayout(device->dispatch_handle,
+                                                           device->bcn_set_layout, NULL);
+      if (device->bcn_shader != VK_NULL_HANDLE)
+         device->dispatch_table.DestroyShaderModule(device->dispatch_handle,
+                                                    device->bcn_shader, NULL);
+      device->bcn_pipeline = VK_NULL_HANDLE;
+      device->bcn_pipe_layout = VK_NULL_HANDLE;
+      device->bcn_set_layout = VK_NULL_HANDLE;
+      device->bcn_shader = VK_NULL_HANDLE;
+
+      device->dispatch_table.DestroyDevice(device->dispatch_handle, pAllocator);
    }
    if (device->emulate_push_descriptor) {
       hash_table_u64_foreach(device->push_dsl_table, e)

@@ -1,4 +1,5 @@
 #include <sys/stat.h>
+#include <pthread.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -52,8 +53,17 @@ static PFN_vkEnumerateInstanceExtensionProperties enumerate_instance_extension_p
 static PFN_vkEnumerateInstanceLayerProperties enumerate_instance_layer_properties;
 static PFN_vkCreateDebugUtilsMessengerEXT create_debug_utils_messenger;
 static PFN_vkDestroyDebugUtilsMessengerEXT destroy_debug_utils_messenger;
-VkDebugUtilsMessengerEXT debugUtilsMessenger;
 static struct vk_instance_extension_table *supported_instance_extensions;
+
+/* Whether the system loader lists VK_EXT_debug_utils.  The wrapper hides the
+ * extension from applications, but needs it for its own validation-log
+ * messenger (see wrapper_CreateInstance). */
+static bool driver_has_debug_utils;
+
+/* The library handle / entrypoints and the supported-extension table are
+ * initialised lazily from whichever thread reaches the first Vulkan call. */
+static pthread_mutex_t library_init_mutex = PTHREAD_MUTEX_INITIALIZER;
+static pthread_mutex_t extension_init_mutex = PTHREAD_MUTEX_INITIALIZER;
 
 bool has_intercepted_layer_paths = false;
 
@@ -65,8 +75,21 @@ bool has_intercepted_layer_paths = false;
 
 #include <dlfcn.h>
 
-static void init_debug_messenger(VkInstance instance) 
+/* Creates the wrapper's internal validation-log messenger on a driver instance
+ * and returns it (VK_NULL_HANDLE when it could not be created).
+ *
+ * The handle is owned by the wrapper_instance it was created for.  It used to
+ * live in one process-wide global, so with two live instances (Wine and DXVK
+ * each create one, and the game retries device creation several times) the
+ * second creation overwrote the first handle: vkDestroyInstance of the first
+ * instance then destroyed the second instance's messenger on the wrong
+ * VkInstance ("Invalid VkDebugUtilsMessengerEXT Object") and the second
+ * instance's messenger was never destroyed ("VkDebugUtilsMessengerEXT has not
+ * been destroyed" at vkDestroyInstance). */
+static VkDebugUtilsMessengerEXT create_debug_messenger(VkInstance instance)
 {
+  VkDebugUtilsMessengerEXT messenger = VK_NULL_HANDLE;
+
   create_debug_utils_messenger = (PFN_vkCreateDebugUtilsMessengerEXT)get_instance_proc_addr(instance, "vkCreateDebugUtilsMessengerEXT");
   destroy_debug_utils_messenger = (PFN_vkDestroyDebugUtilsMessengerEXT)get_instance_proc_addr(instance, "vkDestroyDebugUtilsMessengerEXT");
 
@@ -78,7 +101,7 @@ static void init_debug_messenger(VkInstance instance)
         VK_DEBUG_UTILS_MESSAGE_SEVERITY_VERBOSE_BIT_EXT |
         VK_DEBUG_UTILS_MESSAGE_SEVERITY_ERROR_BIT_EXT |
         VK_DEBUG_UTILS_MESSAGE_SEVERITY_WARNING_BIT_EXT;
-     
+
      const VkDebugUtilsMessageTypeFlagsEXT kMessagesToLog =
         VK_DEBUG_UTILS_MESSAGE_TYPE_GENERAL_BIT_EXT |
         VK_DEBUG_UTILS_MESSAGE_TYPE_VALIDATION_BIT_EXT |
@@ -92,9 +115,14 @@ static void init_debug_messenger(VkInstance instance)
      messengerInfo.pfnUserCallback = &wrapper_debug_utils_messenger;
      messengerInfo.pUserData = NULL;
 
-     create_debug_utils_messenger(instance, &messengerInfo, NULL, &debugUtilsMessenger);
-   }
-  
+     VkResult res = create_debug_utils_messenger(instance, &messengerInfo, NULL, &messenger);
+     if (res != VK_SUCCESS) {
+        WRAPPER_LOG(error, "Failed to create debug messenger, res %d", res);
+        messenger = VK_NULL_HANDLE;
+     }
+  }
+
+  return messenger;
 }
 
 /* The wrapper always sits on top of the device's own Vulkan loader
@@ -120,7 +148,7 @@ static void *get_vulkan_handle(void)
 }
 
 
-static bool vulkan_library_init()
+static bool vulkan_library_init_locked(void)
 {
    if (vulkan_library_handle)
       return true;
@@ -154,9 +182,21 @@ static bool vulkan_library_init()
    return vulkan_library_handle ? true : false;
 }
 
-static VkResult wrapper_vulkan_init()
+static bool vulkan_library_init(void)
+{
+   bool ok;
+
+   pthread_mutex_lock(&library_init_mutex);
+   ok = vulkan_library_init_locked();
+   pthread_mutex_unlock(&library_init_mutex);
+
+   return ok;
+}
+
+static VkResult wrapper_vulkan_init_locked(void)
 {
    VkExtensionProperties *props;
+   struct vk_instance_extension_table *table;
    uint32_t prop_count = 0;
    VkResult result;
 
@@ -180,13 +220,13 @@ static VkResult wrapper_vulkan_init()
       return result;
    }
 
-   supported_instance_extensions = malloc(sizeof(*supported_instance_extensions));
-   if (!supported_instance_extensions) {
+   table = malloc(sizeof(*table));
+   if (!table) {
       free(props);
       return VK_ERROR_OUT_OF_HOST_MEMORY;
    }
 
-   *supported_instance_extensions = wrapper_instance_extensions;
+   *table = wrapper_instance_extensions;
 
    for (uint32_t i = 0; i < prop_count; i++) {
       int idx;
@@ -199,13 +239,28 @@ static VkResult wrapper_vulkan_init()
       if (idx >= VK_INSTANCE_EXTENSION_COUNT)
          continue;
 
-      supported_instance_extensions->extensions[idx] = true;
+      table->extensions[idx] = true;
    }
 
-   supported_instance_extensions->EXT_debug_utils = false;
+   driver_has_debug_utils = table->EXT_debug_utils;
+   table->EXT_debug_utils = false;
 
    free(props);
+
+   /* Publish the table last: no other thread may ever see it half filled. */
+   supported_instance_extensions = table;
    return VK_SUCCESS;
+}
+
+static VkResult wrapper_vulkan_init(void)
+{
+   VkResult result;
+
+   pthread_mutex_lock(&extension_init_mutex);
+   result = wrapper_vulkan_init_locked();
+   pthread_mutex_unlock(&extension_init_mutex);
+
+   return result;
 }
 
 VKAPI_ATTR VkResult VKAPI_CALL
@@ -277,6 +332,7 @@ wrapper_CreateInstance(const VkInstanceCreateInfo *pCreateInfo,
 {
    const char *wrapper_enable_extensions[VK_INSTANCE_EXTENSION_COUNT];
    uint32_t wrapper_enable_extension_count = 0;
+   bool driver_debug_utils_enabled = false;
    VkApplicationInfo wrapper_application_info = {};
    VkInstanceCreateInfo wrapper_create_info = *pCreateInfo;
    struct vk_instance_dispatch_table dispatch_table;
@@ -346,7 +402,7 @@ wrapper_CreateInstance(const VkInstanceCreateInfo *pCreateInfo,
    if (WRAPPER_LOG_LEVEL(validation) || WRAPPER_LOG_LEVEL(apidump)) {
       /* Enumerate available layers (only if the layer-path jailbreak worked). */
       bool have_validation = false, have_api_dump = false;
-      if (has_intercepted_layer_paths) {
+      if (has_intercepted_layer_paths && enumerate_instance_layer_properties) {
          uint32_t layer_count = 0;
          enumerate_instance_layer_properties(&layer_count, NULL);
          if (layer_count) {
@@ -402,6 +458,21 @@ wrapper_CreateInstance(const VkInstanceCreateInfo *pCreateInfo,
             };
             layer_settings_info.pNext = wrapper_create_info.pNext;
             wrapper_create_info.pNext = &layer_settings_info;
+
+            /* The wrapper hides VK_EXT_debug_utils from applications, so
+             * nothing above enabled it, and without it the internal messenger
+             * that writes /sdcard/wrapper/validation/* can never be created.
+             * Enable it on the driver instance only -- the application's view
+             * of the extension list is unchanged. */
+            if (driver_has_debug_utils &&
+                wrapper_enable_extension_count < VK_INSTANCE_EXTENSION_COUNT &&
+                !extension_in_list(wrapper_enable_extensions,
+                                   wrapper_enable_extension_count,
+                                   "VK_EXT_debug_utils")) {
+               wrapper_enable_extensions[wrapper_enable_extension_count++] =
+                  "VK_EXT_debug_utils";
+               driver_debug_utils_enabled = true;
+            }
          }
       }
    }
@@ -424,12 +495,14 @@ wrapper_CreateInstance(const VkInstanceCreateInfo *pCreateInfo,
     * not proof that the extension was enabled for this VkInstance.  Calling
     * it here anyway can enter a partially-built layer dispatch chain (notably
     * api_dump) and crash before the application reaches vkCreateDevice.
-    * Only create the internal messenger when the instance actually enabled
-    * the extension.
+    * Only create the internal messenger when the driver instance actually
+    * enabled the extension: either the application did, or the wrapper itself
+    * enabled it above because the validation layer is active.
     */
    if (WRAPPER_LOG_LEVEL(validation) &&
-       instance->vk.enabled_extensions.EXT_debug_utils) {
-      init_debug_messenger(instance->dispatch_handle);
+       (driver_debug_utils_enabled ||
+        instance->vk.enabled_extensions.EXT_debug_utils)) {
+      instance->debug_messenger = create_debug_messenger(instance->dispatch_handle);
    } else if (WRAPPER_LOG_LEVEL(validation)) {
       WRAPPER_LOG(info, "Skipping debug messenger: VK_EXT_debug_utils is not enabled");
    }
@@ -457,9 +530,13 @@ wrapper_DestroyInstance(VkInstance _instance,
    driver_instance = instance->dispatch_handle;
    destroy_driver_instance = instance->dispatch_table.DestroyInstance;
 
-   if (destroy_debug_utils_messenger && debugUtilsMessenger != VK_NULL_HANDLE) {
-      destroy_debug_utils_messenger(driver_instance, debugUtilsMessenger, pAllocator);
-      debugUtilsMessenger = VK_NULL_HANDLE;
+   /* Destroy this instance's own messenger on this instance.  It was created
+    * with no allocator, so it must be destroyed with none
+    * (VUID-vkDestroyDebugUtilsMessengerEXT-messenger-01916); passing the
+    * application's pAllocator here was invalid usage. */
+   if (destroy_debug_utils_messenger && instance->debug_messenger != VK_NULL_HANDLE) {
+      destroy_debug_utils_messenger(driver_instance, instance->debug_messenger, NULL);
+      instance->debug_messenger = VK_NULL_HANDLE;
    }
 
    /* Tears down the physical devices (WSI) while the driver instance

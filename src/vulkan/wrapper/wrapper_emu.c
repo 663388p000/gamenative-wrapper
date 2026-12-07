@@ -18,9 +18,13 @@
  *   fillModeNonSolid     polygonMode LINE / POINT: the same geometry shader
  *                        turns each triangle into its three edges (a closed
  *                        line strip) or its three corners.
- *   multiDrawIndirect    not emulated. Splitting a multi-draw into individual
- *                        draws changes DrawIndex/gl_DrawID semantics, so the
- *                        feature is exposed only when the driver supports it.
+ *   multiDrawIndirect    vkCmdDrawIndirect / vkCmdDrawIndexedIndirect with
+ *                        drawCount > 1: the multi-draw engine
+ *                        (wrapper_multidraw.c) sends one native draw per
+ *                        entry, in order, after removing the entries the GPU
+ *                        could not read safely. DrawIndex/gl_DrawID reads 0
+ *                        there, so the feature is offered to DXVK / vkd3d only
+ *                        (wrapper_config.h).
  *   multiViewport        not emulated; native driver support is required.
  *   depthClamp           only when the driver lacks it: depthClampEnable
  *                        becomes depthClipEnable = false (VK_EXT_depth_clip_enable).
@@ -40,7 +44,9 @@
  */
 
 #include "wrapper_private.h"
+#include "wrapper_config.h"
 #include "wrapper_log.h"
+#include "wrapper_multidraw.h"
 #include "wrapper_entrypoints.h"
 #include "wrapper_spirv_emu.h"
 #include "spirv_patcher.hpp"
@@ -126,11 +132,12 @@ wrapper_emu_init_physical(struct wrapper_physical_device *pdevice)
          sup->depthClamp = true;
       }
 
-      /*
-       * multiDrawIndirect cannot be emulated by splitting the command into
-       * single draws: DrawIndex/gl_DrawID restarts at zero for each command.
-       * Preserve Vulkan semantics and expose it only when native.
-       */
+      /* multiDrawIndirect: the driver does not have it and the multi-draw engine
+       * stands in for it (one native draw per entry). Whether it is offered is
+       * policy: WRAPPER_CONFIG_MULTI_DRAW_INDIRECT_EMULATION and
+       * WRAPPER_CONFIG_MULTIDRAW_D3D_ONLY, see wrapper_multidraw_wanted(). */
+      if (!base->multiDrawIndirect && wrapper_multidraw_wanted(pdevice))
+         emu->multi_draw_indirect = true;
 
       /* promoted to core in 1.2: same capability, spelled shaderOutput*  */
       if (!ext->EXT_shader_viewport_index_layer && api >= VK_API_VERSION_1_2 &&
@@ -139,6 +146,11 @@ wrapper_emu_init_physical(struct wrapper_physical_device *pdevice)
          pdevice->vk.supported_extensions.EXT_shader_viewport_index_layer = true;
       }
    }
+
+   /* What the application is told is exactly what is backed: the driver, or the
+    * multi-draw engine. A bare "supported" flag left behind by a per-driver
+    * workaround would promise draws that nothing executes. */
+   sup->multiDrawIndirect = base->multiDrawIndirect || emu->multi_draw_indirect;
 
    log_feature_plan(base, ext, sup, &pdevice->vk.supported_extensions, emu);
 }
@@ -158,6 +170,12 @@ wrapper_emu_patch_limits(const struct wrapper_physical_device *pdevice,
       limits->maxCombinedClipAndCullDistances =
          MAX2(limits->maxCombinedClipAndCullDistances, 8);
    }
+
+   /* multiDrawIndirect: the minimum that goes with the feature (a driver
+    * without it reports 1). The engine takes any drawCount up to the cap. */
+   if (emu->multi_draw_indirect)
+      limits->maxDrawIndirectCount = MAX2(limits->maxDrawIndirectCount,
+                                          WRAPPER_CONFIG_MULTIDRAW_ADVERTISED_MAX_COUNT);
 }
 
 /* ------------------------------------------------------- SPIR-V registry */
@@ -233,6 +251,8 @@ shader_free(struct wrapper_emu_shader *s)
 void
 wrapper_emu_finish_device(struct wrapper_device *device)
 {
+   wrapper_multidraw_finish_device(device);
+
    if (device->shader_table) {
       list_for_each_entry_safe(struct wrapper_emu_shader, s, &device->shader_list, link) {
          list_del(&s->link);
@@ -890,39 +910,9 @@ wrapper_emu_rewrite_free(struct wrapper_device *device, struct wrapper_emu_rewri
 
 /* ----------------------------------------------------- indirect draw dispatch */
 
-/*
- * Keep a wrapper entrypoint so generated trampolines have one stable path.
- * MultiDrawIndirect is not emulated: splitting changes DrawIndex/gl_DrawID.
- * When native support is absent the feature is not advertised, and compliant
- * applications must not issue drawCount > 1.
- */
-VKAPI_ATTR void VKAPI_CALL
-wrapper_CmdDrawIndirect(VkCommandBuffer commandBuffer, VkBuffer buffer,
-                        VkDeviceSize offset, uint32_t drawCount, uint32_t stride)
-{
-   VK_FROM_HANDLE(wrapper_command_buffer, wcb, commandBuffer);
-   const struct vk_device_dispatch_table *t = &wcb->device->dispatch_table;
-
-   if (drawCount <= 1 || !wcb->device->emu.multi_draw_indirect) {
-      t->CmdDrawIndirect(wcb->dispatch_handle, buffer, offset, drawCount, stride);
-      return;
-   }
-   t->CmdDrawIndirect(wcb->dispatch_handle, buffer, offset, drawCount, stride);
-}
-
-VKAPI_ATTR void VKAPI_CALL
-wrapper_CmdDrawIndexedIndirect(VkCommandBuffer commandBuffer, VkBuffer buffer,
-                               VkDeviceSize offset, uint32_t drawCount, uint32_t stride)
-{
-   VK_FROM_HANDLE(wrapper_command_buffer, wcb, commandBuffer);
-   const struct vk_device_dispatch_table *t = &wcb->device->dispatch_table;
-
-   if (drawCount <= 1 || !wcb->device->emu.multi_draw_indirect) {
-      t->CmdDrawIndexedIndirect(wcb->dispatch_handle, buffer, offset, drawCount, stride);
-      return;
-   }
-   t->CmdDrawIndexedIndirect(wcb->dispatch_handle, buffer, offset, drawCount, stride);
-}
+/* vkCmdDrawIndirect / vkCmdDrawIndexedIndirect (the generated trampolines call
+ * wrapper_CmdDrawIndirect and wrapper_CmdDrawIndexedIndirect) live in the
+ * multi-draw engine: wrapper_multidraw.c. */
 
 /* ------------------------------------------------- viewport / scissor cmds */
 

@@ -4,7 +4,9 @@
 #include <fcntl.h>
 
 #include "wrapper_private.h"
+#include "wrapper_config.h"
 #include "wrapper_log.h"
+#include "wrapper_multidraw.h"
 #include "spirv_patcher.hpp"
 #include "wrapper_entrypoints.h"
 #include "wrapper_trampolines.h"
@@ -225,12 +227,10 @@ static void process_pnext_chain(VkBaseInStructure *create_info, struct wrapper_p
           }
           case VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_ROBUSTNESS_2_FEATURES_EXT:
              if (pdevice->base_supported_extensions.EXT_robustness2) {
-                /* wrapper_GetPhysicalDeviceFeatures2 reports robustness2 bits
-                 * the driver does not have (robustBufferAccess2 on Mali) so
-                 * DXVK/vkd3d accept the device.  Handing such a bit to the
-                 * native vkCreateDevice fails with VK_ERROR_FEATURE_NOT_PRESENT,
-                 * so forward only what the driver really supports; the rest is
-                 * emulated (nullDescriptor) or simply stays off. */
+                /* Native robustness2: forward only feature bits the ICD
+                 * actually reports. Null-descriptor emulation is used only
+                 * when the extension itself is absent and this structure is
+                 * unlinked below. */
                 VkPhysicalDeviceRobustness2FeaturesEXT *r2 =
                    (VkPhysicalDeviceRobustness2FeaturesEXT *)current;
                 r2->robustBufferAccess2 &= pdevice->base_supported_features.robustBufferAccess2;
@@ -1052,7 +1052,7 @@ static void
 wrapper_emit_diag(struct wrapper_physical_device *pdev,
                   const VkDeviceCreateInfo *ci, VkResult result)
 {
-   const char *en = getenv("WRAPPER_DIAG");
+   const char *en = getenv(WRAPPER_ENV_DIAG);
    if (!en || !atoi(en))
       return;
 
@@ -1062,7 +1062,7 @@ wrapper_emit_diag(struct wrapper_physical_device *pdev,
    char tag[128], defpath[512];
    /* Prefer the app id passed by the launcher (WRAPPER_DIAG_APPID); fall back
     * to the executable name so the file is still unique per game either way. */
-   const char *app = getenv("WRAPPER_DIAG_APPID");
+   const char *app = getenv(WRAPPER_ENV_DIAG_APPID);
    if (!app || !app[0]) {
       app = pdev->instance->vk.app_info.app_name;
       if (!app || !app[0])
@@ -1082,7 +1082,7 @@ wrapper_emit_diag(struct wrapper_physical_device *pdev,
    tag[j] = 0;
    snprintf(defpath, sizeof(defpath),
             "/data/data/app.gamenative/files/imagefs/usr/tmp/wrapper_diag_%s.txt", tag);
-   const char *path = getenv("WRAPPER_DIAG_FILE") ? getenv("WRAPPER_DIAG_FILE") : defpath;
+   const char *path = getenv(WRAPPER_ENV_DIAG_FILE) ? getenv(WRAPPER_ENV_DIAG_FILE) : defpath;
 
    /* Put EVERYTHING needed to diagnose a failing game in ONE shareable file. For
     * a D3D engine, redirect this process's stdout+stderr into the diag file once,
@@ -1149,7 +1149,7 @@ wrapper_emit_diag(struct wrapper_physical_device *pdev,
    D("  ext KHR_vertex_attribute_divisor : %d\n", pdev->base_supported_extensions.KHR_vertex_attribute_divisor);
    D("--- wrapper overrides advertised to the D3D layer ---\n");
    D("  WRAPPER_VK_VERSION advertised : %s\n",
-     getenv("WRAPPER_VK_VERSION") ? getenv("WRAPPER_VK_VERSION") : "(driver default)");
+     getenv(WRAPPER_ENV_VK_VERSION) ? getenv(WRAPPER_ENV_VK_VERSION) : "(driver default)");
    D("  faking VK_EXT_robustness2     : %s\n",
      (pdev->vk.supported_extensions.EXT_robustness2 && !pdev->base_supported_extensions.EXT_robustness2) ? "YES" : "no");
    D("  vertex_attr_divisor EXT alias : %s\n",
@@ -1177,10 +1177,10 @@ wrapper_emit_diag(struct wrapper_physical_device *pdev,
    D("  format diag                   : wrapper-fmtdiag-1\n");
    D("  VK_EXT_device_fault report    : %s\n",
      !pdev->base_supported_extensions.EXT_device_fault ? "unsupported by base driver" :
-     (!getenv("WRAPPER_DEVICE_FAULT") || atoi(getenv("WRAPPER_DEVICE_FAULT")))
+     (!getenv(WRAPPER_ENV_DEVICE_FAULT) || atoi(getenv(WRAPPER_ENV_DEVICE_FAULT)))
         ? "ON (GPU fault dumped on device loss)" : "off (WRAPPER_DEVICE_FAULT=0)");
    D("  push_descriptor emulation     : %s\n",
-     (getenv("WRAPPER_EMULATE_PUSH_DESCRIPTOR") && atoi(getenv("WRAPPER_EMULATE_PUSH_DESCRIPTOR")))
+     (getenv(WRAPPER_ENV_EMULATE_PUSH_DESCRIPTOR) && atoi(getenv(WRAPPER_ENV_EMULATE_PUSH_DESCRIPTOR)))
         ? "ON (forced)" :
      (pdev->vk.supported_extensions.KHR_push_descriptor && !pdev->base_supported_extensions.KHR_push_descriptor)
         ? "ON (base lacks it)" :
@@ -1290,8 +1290,8 @@ wrapper_CreateDevice(VkPhysicalDevice physicalDevice,
     * occurs, so enable it by default whenever the base driver supports it;
     * WRAPPER_DEVICE_FAULT=0 opts out. */
    if (wrapper_device_fault == -1)
-      wrapper_device_fault = getenv("WRAPPER_DEVICE_FAULT")
-         ? atoi(getenv("WRAPPER_DEVICE_FAULT")) : 1;
+      wrapper_device_fault = getenv(WRAPPER_ENV_DEVICE_FAULT)
+         ? atoi(getenv(WRAPPER_ENV_DEVICE_FAULT)) : 1;
 
    bool enable_device_fault = wrapper_device_fault &&
       physical_device->base_supported_extensions.EXT_device_fault;
@@ -1355,7 +1355,7 @@ if (pdf2 && pdf2->features.f) { \
    }
 
    if (wrapper_safe_create_device == -1) {
-      wrapper_safe_create_device = getenv("WRAPPER_SAFE_CREATE_DEVICE") ? atoi(getenv("WRAPPER_SAFE_CREATE_DEVICE")) : 1;
+      wrapper_safe_create_device = getenv(WRAPPER_ENV_SAFE_CREATE_DEVICE) ? atoi(getenv(WRAPPER_ENV_SAFE_CREATE_DEVICE)) : 1;
    }
    
    const bool emulate_query_reset = device->vk.enabled_features.hostQueryReset &&
@@ -1469,8 +1469,8 @@ if (pdf2 && pdf2->features.f) { \
    {
       static int force = -1;
       if (force == -1)
-         force = getenv("WRAPPER_EMULATE_PUSH_DESCRIPTOR")
-            ? atoi(getenv("WRAPPER_EMULATE_PUSH_DESCRIPTOR")) : 0;
+         force = getenv(WRAPPER_ENV_EMULATE_PUSH_DESCRIPTOR)
+            ? atoi(getenv(WRAPPER_ENV_EMULATE_PUSH_DESCRIPTOR)) : 0;
       bool app_wants = device->vk.enabled_extensions.KHR_push_descriptor;
       bool base_has = physical_device->base_supported_extensions.KHR_push_descriptor;
       device->emulate_push_descriptor = app_wants && (force || !base_has);
@@ -3491,7 +3491,7 @@ wrapper_log_device_fault(struct wrapper_device *device)
 
    static int diag = -1;
    if (diag == -1)
-      diag = getenv("WRAPPER_DIAG") ? atoi(getenv("WRAPPER_DIAG")) : 0;
+      diag = getenv(WRAPPER_ENV_DIAG) ? atoi(getenv(WRAPPER_ENV_DIAG)) : 0;
    if (!diag)
       return;
 
@@ -3900,10 +3900,10 @@ wrapper_CreateShaderModule(VkDevice _device,
 
 
    if (wrapper_no_remove_clip_distance == -1)
-      wrapper_no_remove_clip_distance = getenv("WRAPPER_NO_REMOVE_CLIP_DISTANCE") && atoi(getenv("WRAPPER_NO_REMOVE_CLIP_DISTANCE"));
+      wrapper_no_remove_clip_distance = getenv(WRAPPER_ENV_NO_REMOVE_CLIP_DISTANCE) && atoi(getenv(WRAPPER_ENV_NO_REMOVE_CLIP_DISTANCE));
 
    if (wrapper_no_patch_OpConstComp == -1)
-      wrapper_no_patch_OpConstComp = getenv("WRAPPER_NO_PATCH_OPCONSTCOMP") && atoi(getenv("WRAPPER_NO_PATCH_OPCONSTCOMP"));
+      wrapper_no_patch_OpConstComp = getenv(WRAPPER_ENV_NO_PATCH_OPCONSTCOMP) && atoi(getenv(WRAPPER_ENV_NO_PATCH_OPCONSTCOMP));
       
    VkShaderModuleCreateInfo create_info = *pCreateInfo;
    uint32_t *patched_code = NULL;
@@ -3932,6 +3932,12 @@ wrapper_CreateShaderModule(VkDevice _device,
    /* The driver copies the SPIR-V: the patched copy was leaked for every
     * shader module on Mali. */
    free(patched_code);
+
+   /* The multi-draw engine only looks at the application's SPIR-V (does it
+    * read DrawIndex?); it keeps nothing. */
+   if (result == VK_SUCCESS)
+      wrapper_multidraw_note_shader(device, pCreateInfo->pCode,
+                                    pCreateInfo->codeSize);
 
    if (result == VK_SUCCESS && wrapper_emu_wants_shaders(device))
       wrapper_emu_add_shader(device, *pShaderModule,
@@ -4044,7 +4050,7 @@ wrapper_diag_on(void)
 {
    static int on = -1;
    if (on == -1)
-      on = getenv("WRAPPER_DIAG") ? atoi(getenv("WRAPPER_DIAG")) : 0;
+      on = getenv(WRAPPER_ENV_DIAG) ? atoi(getenv(WRAPPER_ENV_DIAG)) : 0;
    return on;
 }
 
@@ -4053,7 +4059,7 @@ wrapper_diag_append(const char *fmt, ...)
 {
    if (!wrapper_diag_on())
       return;
-   const char *aid = getenv("WRAPPER_DIAG_APPID");
+   const char *aid = getenv(WRAPPER_ENV_DIAG_APPID);
    char tp[256];
    snprintf(tp, sizeof(tp),
       "/data/data/app.gamenative/files/imagefs/usr/tmp/wrapper_diag_%s.txt",

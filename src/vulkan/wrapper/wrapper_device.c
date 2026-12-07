@@ -340,6 +340,43 @@ static void process_pnext_chain(VkBaseInStructure *create_info, struct wrapper_p
    }
 }
 
+/* The wrapper's own WSI (Mesa wsi_common) creates a timeline semaphore for every
+ * swapchain (the present-id / present-wait timeline).  VK_KHR_timeline_semaphore
+ * is always appended to the native extension list (wrapper_append_required_
+ * extensions), but the *feature* was only enabled when the application asked for
+ * it, and D3D translation layers such as DXVK 1.x never do.  The native driver
+ * then saw vkCreateSemaphore(type = TIMELINE) on a device created without the
+ * feature (VUID-VkSemaphoreTypeCreateInfo-timelineSemaphore-03252), which a
+ * driver is free to treat as a plain binary semaphore.
+ *
+ * Switch the feature on for the native device.  If the application's chain
+ * already carries it in a struct that can express it, set the bit there (a
+ * second struct would be invalid: VUID-VkDeviceCreateInfo-pNext-02829 and
+ * -02830); otherwise put `own` at the head of the chain.  The application's
+ * structs are only read by the native vkCreateDevice call, the same way
+ * process_pnext_chain() already edits them in place. */
+static void
+wrapper_enable_timeline_semaphore(VkDeviceCreateInfo *info,
+                                  VkPhysicalDeviceTimelineSemaphoreFeatures *own)
+{
+   for (const VkBaseInStructure *s = info->pNext; s; s = s->pNext) {
+      if (s->sType == VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_2_FEATURES) {
+         ((VkPhysicalDeviceVulkan12Features *)s)->timelineSemaphore = VK_TRUE;
+         return;
+      }
+      if (s->sType == VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_TIMELINE_SEMAPHORE_FEATURES) {
+         ((VkPhysicalDeviceTimelineSemaphoreFeatures *)s)->timelineSemaphore = VK_TRUE;
+         return;
+      }
+   }
+
+   memset(own, 0, sizeof(*own));
+   own->sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_TIMELINE_SEMAPHORE_FEATURES;
+   own->pNext = (void *)info->pNext;
+   own->timelineSemaphore = VK_TRUE;
+   info->pNext = own;
+}
+
 /* True when the emulation shares this queue with the application, so submits on
  * it must be serialised against the internal one.  A private queue is invisible
  * to the application, so no wrapper_queue ever carries its handle and this
@@ -1192,6 +1229,7 @@ wrapper_CreateDevice(VkPhysicalDevice physicalDevice,
    };
    bool used_fallback_create = false;
    VkPhysicalDeviceFeatures2 core_features_only;
+   VkPhysicalDeviceTimelineSemaphoreFeatures timeline_features;
    VkDeviceQueueCreateInfo *query_reset_queues = NULL;
    float *query_reset_priorities = NULL;
 
@@ -1291,6 +1329,11 @@ if (pdf2 && pdf2->features.f) { \
 #undef DISABLE_FEATURE
 
    process_pnext_chain((VkBaseInStructure *)&wrapper_create_info, device->physical);
+
+   /* The WSI needs timeline semaphores whether or not the application does
+    * (see wrapper_enable_timeline_semaphore). */
+   if (physical_device->base_supported_features.timelineSemaphore)
+      wrapper_enable_timeline_semaphore(&wrapper_create_info, &timeline_features);
 
    /* Request the deviceFault feature. Only inject our struct if the client
     * didn't already provide one (it manages its own if so). */
@@ -1790,8 +1833,35 @@ wrapper_CreateImage(VkDevice _device,
     * driver. */
    create_info = *pCreateInfo;
 
+   /* Mesa's WSI tags the swapchain images it creates with a private structure
+    * (sType 1000001002) that only this wrapper understands.  The native driver
+    * does not know it and the validation layer reports it for every swapchain
+    * image (VUID-VkImageCreateInfo-pNext-pNext), so hide it from the driver for
+    * the duration of the call.  The caller's chain is put back afterwards: the
+    * WSI keeps using the same create info. */
+   VkBaseInStructure *wsi_prev = NULL;
+   const VkBaseInStructure *wsi_node = NULL;
+   if (is_wsi_image) {
+      for (const VkBaseInStructure *s = create_info.pNext; s; s = s->pNext) {
+         if (s->sType == VK_STRUCTURE_TYPE_WSI_IMAGE_CREATE_INFO_MESA) {
+            wsi_node = s;
+            break;
+         }
+         wsi_prev = (VkBaseInStructure *)s;
+      }
+      if (wsi_node) {
+         if (wsi_prev)
+            wsi_prev->pNext = wsi_node->pNext;
+         else
+            create_info.pNext = wsi_node->pNext;
+      }
+   }
+
    res = device->dispatch_table.CreateImage(device->dispatch_handle,
       &create_info, pAllocator, pImage);
+
+   if (wsi_node && wsi_prev)
+      wsi_prev->pNext = wsi_node;
 
    if (patched_ext_info)
       patched_ext_info->handleTypes = requested_handle_types;
@@ -3480,7 +3550,8 @@ wrapper_QueueSubmit(VkQueue _queue, uint32_t submitCount,
    if (queue->device->query_reset_queue && vk_device_is_lost(&queue->device->vk))
       return VK_ERROR_DEVICE_LOST;
    const bool serialise = wrapper_query_reset_owns_queue(queue);
-   VkSubmitInfo wrapper_submits[submitCount];
+   /* A zero-length VLA is undefined; vkQueueSubmit(count = 0, fence) is legal. */
+   VkSubmitInfo wrapper_submits[submitCount ? submitCount : 1];
    VkCommandBuffer *command_buffers;
    VkResult result;
 
@@ -3508,6 +3579,9 @@ wrapper_QueueSubmit(VkQueue _queue, uint32_t submitCount,
    if (serialise)
       simple_mtx_unlock(&queue->device->query_reset_mutex);
 
+   if (result != VK_SUCCESS)
+      WRAPPER_LOG(error, "vkQueueSubmit failed, res %d", result);
+
    if (result == VK_ERROR_DEVICE_LOST)
       wrapper_log_device_fault(queue->device);
 
@@ -3525,7 +3599,7 @@ wrapper_QueueSubmit2(VkQueue _queue, uint32_t submitCount,
    if (queue->device->query_reset_queue && vk_device_is_lost(&queue->device->vk))
       return VK_ERROR_DEVICE_LOST;
    const bool serialise = wrapper_query_reset_owns_queue(queue);
-   VkSubmitInfo2 wrapper_submits[submitCount];
+   VkSubmitInfo2 wrapper_submits[submitCount ? submitCount : 1];
    VkCommandBufferSubmitInfo *command_buffers;
    VkResult result;
 
@@ -3704,6 +3778,9 @@ legacy_submit_cleanup:
    if (serialise)
       simple_mtx_unlock(&queue->device->query_reset_mutex);
 
+   if (result != VK_SUCCESS)
+      WRAPPER_LOG(error, "vkQueueSubmit2 failed, res %d", result);
+
    if (result == VK_ERROR_DEVICE_LOST)
       wrapper_log_device_fault(queue->device);
 
@@ -3829,6 +3906,7 @@ wrapper_CreateShaderModule(VkDevice _device,
       wrapper_no_patch_OpConstComp = getenv("WRAPPER_NO_PATCH_OPCONSTCOMP") && atoi(getenv("WRAPPER_NO_PATCH_OPCONSTCOMP"));
       
    VkShaderModuleCreateInfo create_info = *pCreateInfo;
+   uint32_t *patched_code = NULL;
 
    simple_mtx_lock(&device->resource_mutex);
 
@@ -3839,6 +3917,7 @@ wrapper_CreateShaderModule(VkDevice _device,
          if (!wrapper_no_patch_OpConstComp) patch_OpConstantComposite_to_OpSpecConstantComposite(code, create_info.codeSize / sizeof(uint32_t));
          if (!wrapper_no_remove_clip_distance) remove_ClipDistance(code, &create_info.codeSize);
          create_info.pCode = code;
+         patched_code = code;
       }
    }
 
@@ -3846,9 +3925,13 @@ wrapper_CreateShaderModule(VkDevice _device,
 
    if (WRAPPER_LOG_LEVEL(shader))
       dump_shader_code(create_info.pCode, create_info.codeSize);
-   
+
    VkResult result = device->dispatch_table.CreateShaderModule(
       device->dispatch_handle, &create_info, pAllocator, pShaderModule);
+
+   /* The driver copies the SPIR-V: the patched copy was leaked for every
+    * shader module on Mali. */
+   free(patched_code);
 
    if (result == VK_SUCCESS && wrapper_emu_wants_shaders(device))
       wrapper_emu_add_shader(device, *pShaderModule,

@@ -136,6 +136,10 @@ ${e.prefixed_name('wrapper_tramp')}(${e.decl_params()})
     wrapper_CmdDrawIndirect(${e.call_params()});
     % elif e.name == 'CmdDrawIndexedIndirect':
     wrapper_CmdDrawIndexedIndirect(${e.call_params()});
+    % elif e.name == 'CmdDrawMultiEXT':
+    wrapper_CmdDrawMultiEXT(${e.call_params()});
+    % elif e.name == 'CmdDrawMultiIndexedEXT':
+    wrapper_CmdDrawMultiIndexedEXT(${e.call_params()});
     % else:
     VK_FROM_HANDLE(wrapper_command_buffer, wcb, ${e.params[0].name});
     % if e.return_type == 'void':

@@ -39,6 +39,14 @@
  * translate do not read it; the feature is therefore advertised to them only
  * (WRAPPER_CONFIG_MULTIDRAW_D3D_ONLY), and every shader module is scanned: the
  * first one that does read DrawIndex is reported in the log.
+ *
+ * VK_EXT_multi_draw (vkCmdDrawMultiEXT, vkCmdDrawMultiIndexedEXT) is handled at
+ * the end of this file, native first: a driver that has the extension gets its
+ * own commands (the wrapper only forwards them); a driver without it gets the
+ * extension from the wrapper, which records one native draw per entry, in
+ * order. The entries are read from CPU memory when the command is recorded, so
+ * unlike the indirect commands nothing can be wrong about their contents.
+ * DrawIndex reads 0 there, for the reason given above.
  */
 
 #include "wrapper_private.h"
@@ -63,6 +71,7 @@
 
 static struct {
    uint32_t commands;       /* multi-draw commands the engine handled        */
+   uint32_t ext_commands;   /* of which VK_EXT_multi_draw commands (emulated) */
    uint32_t sub_draws;      /* entries sent to the driver                    */
    uint32_t native_calls;   /* native draw commands recorded for them        */
    uint32_t fixed;          /* commands that needed a fix                    */
@@ -357,6 +366,117 @@ wrapper_CmdDrawIndexedIndirect(VkCommandBuffer commandBuffer, VkBuffer buffer,
    md_cmd(commandBuffer, MD_DRAW_INDEXED, buffer, offset, drawCount, stride);
 }
 
+/* ------------------------------------------------------- VK_EXT_multi_draw */
+
+/* Bookkeeping of one emulated command: counters and the one-time log lines. */
+static void
+md_ext_account(bool indexed, uint32_t draw_count, uint32_t calls)
+{
+   const uint32_t cap = WRAPPER_CONFIG_MULTI_DRAW_EXT_MAX_SUBDRAWS;
+   const uint32_t over = draw_count > cap ? draw_count - cap : 0;
+
+   md_add(&md_stats.commands, 1);
+   md_add(&md_stats.ext_commands, 1);
+   md_add(&md_stats.sub_draws, calls);
+   md_add(&md_stats.native_calls, calls);
+   md_add(&md_stats.dropped, over);
+   if (over)
+      md_add(&md_stats.fixed, 1);
+   md_max(&md_stats.largest, draw_count);
+
+   if (indexed)
+      MD_LOG_ONCE("VK_EXT_multi_draw: vkCmdDrawMultiIndexedEXT is provided by the wrapper "
+                  "(drawCount=%u -> %u native draw call(s), one per entry; DrawIndex reads 0)",
+                  draw_count, calls);
+   else
+      MD_LOG_ONCE("VK_EXT_multi_draw: vkCmdDrawMultiEXT is provided by the wrapper "
+                  "(drawCount=%u -> %u native draw call(s), one per entry; DrawIndex reads 0)",
+                  draw_count, calls);
+   if (over)
+      MD_LOG_ONCE("VK_EXT_multi_draw: drawCount=%u is above the safety cap of %u draws, "
+                  "the last %u draw(s) are dropped", draw_count, cap, over);
+}
+
+VKAPI_ATTR void VKAPI_CALL
+wrapper_CmdDrawMultiEXT(VkCommandBuffer commandBuffer, uint32_t drawCount,
+                        const VkMultiDrawInfoEXT *pVertexInfo, uint32_t instanceCount,
+                        uint32_t firstInstance, uint32_t stride)
+{
+   VK_FROM_HANDLE(wrapper_command_buffer, wcb, commandBuffer);
+   struct wrapper_device *device = wcb->device;
+   uint32_t calls = 0;
+
+   /* The driver has the extension: its own command, untouched. */
+   if (!device->physical->emu.multi_draw_ext && device->dispatch_table.CmdDrawMultiEXT) {
+      device->dispatch_table.CmdDrawMultiEXT(wcb->dispatch_handle, drawCount, pVertexInfo,
+                                             instanceCount, firstInstance, stride);
+      return;
+   }
+
+   if (!pVertexInfo || !drawCount || !instanceCount)
+      return;
+
+   const uint32_t n = MIN2(drawCount, (uint32_t)WRAPPER_CONFIG_MULTI_DRAW_EXT_MAX_SUBDRAWS);
+
+   for (uint32_t i = 0; i < n; i++) {
+      /* `stride` is a byte distance; it is not looked at for a single draw. */
+      const VkMultiDrawInfoEXT *d =
+         (const VkMultiDrawInfoEXT *)((const uint8_t *)pVertexInfo + (size_t)i * stride);
+
+      if (!d->vertexCount)
+         continue;
+
+      device->dispatch_table.CmdDraw(wcb->dispatch_handle, d->vertexCount, instanceCount,
+                                     d->firstVertex, firstInstance);
+      calls++;
+   }
+
+   md_ext_account(false, drawCount, calls);
+}
+
+VKAPI_ATTR void VKAPI_CALL
+wrapper_CmdDrawMultiIndexedEXT(VkCommandBuffer commandBuffer, uint32_t drawCount,
+                               const VkMultiDrawIndexedInfoEXT *pIndexInfo,
+                               uint32_t instanceCount, uint32_t firstInstance,
+                               uint32_t stride, const int32_t *pVertexOffset)
+{
+   VK_FROM_HANDLE(wrapper_command_buffer, wcb, commandBuffer);
+   struct wrapper_device *device = wcb->device;
+   uint32_t calls = 0;
+
+   /* The driver has the extension: its own command, untouched. */
+   if (!device->physical->emu.multi_draw_ext && device->dispatch_table.CmdDrawMultiIndexedEXT) {
+      device->dispatch_table.CmdDrawMultiIndexedEXT(wcb->dispatch_handle, drawCount, pIndexInfo,
+                                                    instanceCount, firstInstance, stride,
+                                                    pVertexOffset);
+      return;
+   }
+
+   if (!pIndexInfo || !drawCount || !instanceCount)
+      return;
+
+   const uint32_t n = MIN2(drawCount, (uint32_t)WRAPPER_CONFIG_MULTI_DRAW_EXT_MAX_SUBDRAWS);
+
+   for (uint32_t i = 0; i < n; i++) {
+      const VkMultiDrawIndexedInfoEXT *d =
+         (const VkMultiDrawIndexedInfoEXT *)((const uint8_t *)pIndexInfo + (size_t)i * stride);
+
+      if (!d->indexCount)
+         continue;
+
+      /* A non-NULL pVertexOffset replaces the vertexOffset of every entry (and
+       * the entries' own field is not read: the application may have laid the
+       * array out without it). */
+      device->dispatch_table.CmdDrawIndexed(wcb->dispatch_handle, d->indexCount, instanceCount,
+                                            d->firstIndex,
+                                            pVertexOffset ? *pVertexOffset : d->vertexOffset,
+                                            firstInstance);
+      calls++;
+   }
+
+   md_ext_account(true, drawCount, calls);
+}
+
 /* ----------------------------------------------------------------- policy */
 
 bool
@@ -366,6 +486,22 @@ wrapper_multidraw_wanted(const struct wrapper_physical_device *pdevice)
    (void)pdevice;
    return false;
 #elif WRAPPER_CONFIG_MULTIDRAW_D3D_ONLY
+   const char *eng = pdevice->instance->vk.app_info.engine_name;
+
+   return eng && (strstr(eng, "DXVK") || strstr(eng, "vkd3d"));
+#else
+   (void)pdevice;
+   return true;
+#endif
+}
+
+bool
+wrapper_multidraw_ext_wanted(const struct wrapper_physical_device *pdevice)
+{
+#if !WRAPPER_CONFIG_MULTI_DRAW_EXT_EMULATION
+   (void)pdevice;
+   return false;
+#elif WRAPPER_CONFIG_MULTI_DRAW_EXT_D3D_ONLY
    const char *eng = pdevice->instance->vk.app_info.engine_name;
 
    return eng && (strstr(eng, "DXVK") || strstr(eng, "vkd3d"));
@@ -431,7 +567,8 @@ wrapper_multidraw_note_shader(const struct wrapper_device *device,
    static bool seen;
 
    /* Only an emulated multi-draw can get DrawIndex wrong. */
-   if (!device->physical->emu.multi_draw_indirect ||
+   if ((!device->physical->emu.multi_draw_indirect &&
+        !device->physical->emu.multi_draw_ext) ||
        __atomic_load_n(&seen, __ATOMIC_RELAXED))
       return;
 
@@ -455,10 +592,11 @@ wrapper_multidraw_finish_device(const struct wrapper_device *device)
    const uint32_t commands = __atomic_load_n(&md_stats.commands, __ATOMIC_RELAXED);
 
    if (commands)
-      WRAPPER_LOG(info, "Multi-draw engine: %u command(s) -> %u native draw call(s) "
-                  "carrying %u draw(s); %u command(s) fixed, %u draw(s) dropped; "
-                  "largest drawCount %u",
+      WRAPPER_LOG(info, "Multi-draw engine: %u command(s) (%u VK_EXT_multi_draw) -> "
+                  "%u native draw call(s) carrying %u draw(s); %u command(s) fixed, "
+                  "%u draw(s) dropped; largest drawCount %u",
                   commands,
+                  __atomic_load_n(&md_stats.ext_commands, __ATOMIC_RELAXED),
                   __atomic_load_n(&md_stats.native_calls, __ATOMIC_RELAXED),
                   __atomic_load_n(&md_stats.sub_draws, __ATOMIC_RELAXED),
                   __atomic_load_n(&md_stats.fixed, __ATOMIC_RELAXED),

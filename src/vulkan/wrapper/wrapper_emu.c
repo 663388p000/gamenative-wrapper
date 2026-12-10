@@ -25,6 +25,10 @@
  *                        could not read safely. DrawIndex/gl_DrawID reads 0
  *                        there, so the feature is offered to DXVK / vkd3d only
  *                        (wrapper_config.h).
+ *   VK_EXT_multi_draw    vkCmdDrawMultiEXT / vkCmdDrawMultiIndexedEXT: one
+ *                        native draw per entry, in order (wrapper_multidraw.c).
+ *                        Only when the driver does not have the extension;
+ *                        DrawIndex reads 0 there.
  *   multiViewport        not emulated; native driver support is required.
  *   depthClamp           only when the driver lacks it: depthClampEnable
  *                        becomes depthClipEnable = false (VK_EXT_depth_clip_enable).
@@ -79,7 +83,8 @@ log_feature_plan(const struct vk_features *base, const struct vk_device_extensio
    WRAPPER_LOG(info,
       "Features: clip=%d(%s) cull=%d(%s) depthClamp=%d(%s) depthBiasClamp=%d(%s) "
       "fillModeNonSolid=%d(%s) multiViewport=%d(%s) viewportIndexExt=%d(%s) "
-      "multiDrawIndirect=%d(%s) | geometry=%d tessellation=%d drawIndirectFirstInstance=%d imageGatherExtended=%d",
+      "multiDrawIndirect=%d(%s) multiDraw=%d(%s) | geometry=%d tessellation=%d "
+      "drawIndirectFirstInstance=%d imageGatherExtended=%d",
       sup->shaderClipDistance, state_str(base->shaderClipDistance, emu->clip_distance),
       sup->shaderCullDistance, state_str(base->shaderCullDistance, emu->cull_distance),
       sup->depthClamp, state_str(base->depthClamp, emu->depth_clamp),
@@ -89,6 +94,7 @@ log_feature_plan(const struct vk_features *base, const struct vk_device_extensio
       sup_ext->EXT_shader_viewport_index_layer,
       state_str(ext->EXT_shader_viewport_index_layer, emu->viewport_index_layer),
       sup->multiDrawIndirect, state_str(base->multiDrawIndirect, emu->multi_draw_indirect),
+      sup->multiDraw, state_str(ext->EXT_multi_draw, emu->multi_draw_ext),
       sup->geometryShader, sup->tessellationShader,
       sup->drawIndirectFirstInstance, sup->shaderImageGatherExtended);
 }
@@ -139,6 +145,15 @@ wrapper_emu_init_physical(struct wrapper_physical_device *pdevice)
       if (!base->multiDrawIndirect && wrapper_multidraw_wanted(pdevice))
          emu->multi_draw_indirect = true;
 
+      /* VK_EXT_multi_draw: the driver does not have the extension and the
+       * wrapper stands in for it (one native draw per entry). Policy is in
+       * wrapper_config.h, see wrapper_multidraw_ext_wanted(). */
+      if (!ext->EXT_multi_draw && wrapper_multidraw_ext_wanted(pdevice)) {
+         emu->multi_draw_ext = true;
+         pdevice->vk.supported_extensions.EXT_multi_draw = true;
+         sup->multiDraw = true;
+      }
+
       /* promoted to core in 1.2: same capability, spelled shaderOutput*  */
       if (!ext->EXT_shader_viewport_index_layer && api >= VK_API_VERSION_1_2 &&
           base->shaderOutputViewportIndex && base->shaderOutputLayer) {
@@ -151,6 +166,8 @@ wrapper_emu_init_physical(struct wrapper_physical_device *pdevice)
     * multi-draw engine. A bare "supported" flag left behind by a per-driver
     * workaround would promise draws that nothing executes. */
    sup->multiDrawIndirect = base->multiDrawIndirect || emu->multi_draw_indirect;
+   sup->multiDraw = base->multiDraw || emu->multi_draw_ext;
+   pdevice->vk.supported_extensions.EXT_multi_draw = ext->EXT_multi_draw || emu->multi_draw_ext;
 
    log_feature_plan(base, ext, sup, &pdevice->vk.supported_extensions, emu);
 }
@@ -216,14 +233,24 @@ wrapper_emu_init_device(struct wrapper_device *device)
    device->emu.depth_clamp &= device->vk.enabled_features.depthClamp;
    device->emu.multi_viewport &= device->vk.enabled_features.multiViewport;
    device->emu.multi_draw_indirect &= device->vk.enabled_features.multiDrawIndirect;
+   device->emu.multi_draw_ext &= device->vk.enabled_features.multiDraw;
 
    device->emu_depth_clip =
       device->emu.depth_clamp &&
       device->vk.enabled_extensions.EXT_depth_clip_enable &&
       device->vk.enabled_features.depthClipEnable;
-   device->emu_gs = device->vk.enabled_features.geometryShader;
+   /* The cull-distance and wireframe emulations are built on a geometry shader
+    * the application never asked for. While one of them is active the native
+    * device gets the geometry-shader feature, and the point-size feature that
+    * lets the geometry stage forward gl_PointSize, whatever the application
+    * enabled (wrapper_device.c, wrapper_enable_native_gs()). Keying this on
+    * what the application enabled switched both emulations off for every
+    * application that only asks for fillModeNonSolid / shaderCullDistance. */
+   device->emu_gs = device->physical->base_supported_features.geometryShader &&
+                    (device->emu.cull_distance || device->emu.fill_mode);
    device->emu_gs_point_size =
-      device->vk.enabled_features.shaderTessellationAndGeometryPointSize;
+      device->emu_gs &&
+      device->physical->base_supported_features.shaderTessellationAndGeometryPointSize;
 
    simple_mtx_init(&device->shader_mutex, mtx_plain);
 

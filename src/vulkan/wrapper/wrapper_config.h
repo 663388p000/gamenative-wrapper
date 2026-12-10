@@ -35,7 +35,7 @@
  *    single-draw path. The emulation cannot reproduce DrawIndex (gl_DrawID),
  *    which native Vulkan renderers do read.
  * 0: every application sees the feature. */
-#define WRAPPER_CONFIG_MULTIDRAW_D3D_ONLY 1
+#define WRAPPER_CONFIG_MULTIDRAW_D3D_ONLY 0
 
 /* Check every multi-draw command before it reaches the driver and drop the
  * draws the GPU could not read safely (past the end of the indirect buffer, on

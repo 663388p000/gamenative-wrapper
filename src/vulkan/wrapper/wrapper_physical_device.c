@@ -1,7 +1,9 @@
+#include <ctype.h>
 #include <math.h>
 #include <fcntl.h>
 
 #include "wrapper_private.h"
+#include "wrapper_config.h"
 #include "wrapper_log.h"
 #include "wrapper_entrypoints.h"
 #include "wrapper_trampolines.h"
@@ -96,6 +98,155 @@ wrapper_prefix_device_name(char name[VK_MAX_PHYSICAL_DEVICE_NAME_SIZE],
 
    snprintf(wrapped, sizeof(wrapped), "Wrapper(%s)", override ? override : name);
    memcpy(name, wrapped, sizeof(wrapped));
+}
+
+/* ------------------------------------------------------------- GPU policy */
+
+/* Arm's vendor id as the Mali drivers report it. */
+#define WRAPPER_ARM_VENDOR_ID 0x13B5
+
+/* Case-insensitive search for a lower-case word. */
+static bool
+name_has_word(const char *name, const char *word)
+{
+   const size_t n = strlen(word);
+
+   for (; name && *name; name++) {
+      size_t i = 0;
+
+      while (i < n && name[i] && tolower((unsigned char)name[i]) == word[i])
+         i++;
+      if (i == n)
+         return true;
+   }
+
+   return false;
+}
+
+bool
+wrapper_gpu_is_mali(uint32_t vendor_id, VkDriverId driver_id, const char *device_name)
+{
+   if (driver_id == VK_DRIVER_ID_ARM_PROPRIETARY || driver_id == VK_DRIVER_ID_MESA_PANVK)
+      return true;
+
+   if (vendor_id == WRAPPER_ARM_VENDOR_ID)
+      return true;
+
+   return name_has_word(device_name, "mali") || name_has_word(device_name, "immortalis");
+}
+
+bool
+wrapper_native_gpu_is_mali(PFN_vkGetInstanceProcAddr get_instance_proc_addr,
+                           VkInstance native_instance, VkPhysicalDevice native_device,
+                           char *name, size_t name_size)
+{
+   PFN_vkGetPhysicalDeviceProperties2 get_properties2 =
+      (PFN_vkGetPhysicalDeviceProperties2)
+         get_instance_proc_addr(native_instance, "vkGetPhysicalDeviceProperties2");
+   VkPhysicalDeviceProperties properties;
+   VkDriverId driver_id = 0;
+
+   memset(&properties, 0, sizeof(properties));
+
+   if (get_properties2) {
+      VkPhysicalDeviceDriverProperties driver = {
+         .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_DRIVER_PROPERTIES,
+      };
+      VkPhysicalDeviceProperties2 properties2 = {
+         .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2,
+         .pNext = &driver,
+      };
+
+      get_properties2(native_device, &properties2);
+      properties = properties2.properties;
+      driver_id = driver.driverID;
+   } else {
+      PFN_vkGetPhysicalDeviceProperties get_properties =
+         (PFN_vkGetPhysicalDeviceProperties)
+            get_instance_proc_addr(native_instance, "vkGetPhysicalDeviceProperties");
+
+      if (!get_properties)
+         return false;
+      get_properties(native_device, &properties);
+   }
+
+   if (name && name_size)
+      snprintf(name, name_size, "%s", properties.deviceName);
+
+   return wrapper_gpu_is_mali(properties.vendorID, driver_id, properties.deviceName);
+}
+
+/* Vulkan 1.3 lowering (dynamic rendering, synchronization2, ... on top of a
+ * 1.1/1.2 driver). It exists for a driver that does not have 1.3 and is only
+ * ever switched on for such a driver: one that has 1.3 itself always has its
+ * own entry points called, whatever WRAPPER_EMULATE_VULKAN_1_3 says. */
+static bool
+wrapper_plan_vulkan13(const struct wrapper_physical_device *pdevice)
+{
+   const uint32_t native = pdevice->properties2.properties.apiVersion;
+   const char *env = getenv(WRAPPER_ENV_EMULATE_VULKAN_1_3);
+
+   if (native >= VK_API_VERSION_1_3) {
+      WRAPPER_LOG(info, "Vulkan 1.3: native (driver reports %u.%u), nothing is emulated",
+                  VK_API_VERSION_MAJOR(native), VK_API_VERSION_MINOR(native));
+      return false;
+   }
+
+   if (!WRAPPER_CONFIG_VULKAN13_EMULATION || !env || !atoi(env))
+      return false;
+
+   WRAPPER_LOG(info, "Vulkan 1.3: lowering core 1.3 calls for a %u.%u driver "
+                     "(WRAPPER_EMULATE_VULKAN_1_3)",
+               VK_API_VERSION_MAJOR(native), VK_API_VERSION_MINOR(native));
+   return true;
+}
+
+/* VK_KHR_map_memory2 and VK_EXT_map_memory_placed. The driver's own are used
+ * when it has them. Otherwise the wrapper provides them: map_memory2 is a thin
+ * layer over vkMapMemory, placed maps need the dma-buf backing (the wrapper maps
+ * the buffer itself, at the address the application chose). */
+static void
+wrapper_plan_map_memory(struct wrapper_physical_device *pdevice, bool dmabuf_memory,
+                        bool disabled)
+{
+   const struct vk_device_extension_table *base_ext = &pdevice->base_supported_extensions;
+   const struct vk_features *base = &pdevice->base_supported_features;
+   struct vk_device_extension_table *ext = &pdevice->vk.supported_extensions;
+   struct vk_features *sup = &pdevice->vk.supported_features;
+
+   pdevice->emulate_map_placed = false;
+
+   if (disabled) {
+      WRAPPER_LOG(info, "Disabling VK_EXT_map_memory_placed and VK_KHR_map_memory2");
+      ext->EXT_map_memory_placed = false;
+      ext->KHR_map_memory2 = false;
+      sup->memoryMapPlaced = false;
+      sup->memoryUnmapReserve = false;
+      return;
+   }
+
+   if (base_ext->EXT_map_memory_placed && base_ext->KHR_map_memory2 && base->memoryMapPlaced) {
+      WRAPPER_LOG(info, "VK_EXT_map_memory_placed: native");
+      return;
+   }
+
+   if (!base_ext->KHR_map_memory2) {
+      WRAPPER_LOG(info, "VK_KHR_map_memory2: provided by the wrapper");
+      ext->KHR_map_memory2 = true;
+   }
+
+   if (dmabuf_memory) {
+      WRAPPER_LOG(info, "VK_EXT_map_memory_placed: provided by the wrapper (dma-buf memory)");
+      ext->EXT_map_memory_placed = true;
+      sup->memoryMapPlaced = true;
+      sup->memoryUnmapReserve = true;
+      pdevice->emulate_map_placed = true;
+   } else {
+      WRAPPER_LOG(info, "VK_EXT_map_memory_placed: not offered (nothing to back it)");
+      ext->EXT_map_memory_placed = false;
+      sup->memoryMapPlaced = false;
+      sup->memoryUnmapReserve = false;
+   }
 }
 
 static VkResult
@@ -205,7 +356,6 @@ VkResult enumerate_physical_device(struct vk_instance *_instance)
    VkPhysicalDevice *physical_devices;
    uint32_t physical_device_count;
    static int wrapper_disable_placed = -1;
-   static int wrapper_dmaheap_cached = -1;
    static int wrapper_disable_present_wait = -1;
    VkResult result;
 
@@ -236,8 +386,22 @@ VkResult enumerate_physical_device(struct vk_instance *_instance)
    }
    
    for (int i = 0; i < physical_device_count; i++) {
-      PFN_vkGetInstanceProcAddr get_instance_proc_addr;
+      PFN_vkGetInstanceProcAddr get_instance_proc_addr =
+         instance->dispatch_table.GetInstanceProcAddr;
       struct wrapper_physical_device *pdevice;
+
+      /* Only Arm Mali GPUs are accepted. What the native driver reports decides,
+       * before anything is allocated for the device. */
+      if (WRAPPER_CONFIG_MALI_ONLY) {
+         char gpu_name[VK_MAX_PHYSICAL_DEVICE_NAME_SIZE];
+
+         if (!wrapper_native_gpu_is_mali(get_instance_proc_addr, instance->dispatch_handle,
+                                         physical_devices[i], gpu_name, sizeof(gpu_name))) {
+            WRAPPER_LOG(info, "Ignoring GPU '%s': this wrapper works with Arm Mali GPUs only",
+                        gpu_name);
+            continue;
+         }
+      }
 
       pdevice = vk_zalloc(&_instance->alloc, sizeof(*pdevice), 8,
                           VK_SYSTEM_ALLOCATION_SCOPE_INSTANCE);
@@ -266,7 +430,8 @@ VkResult enumerate_physical_device(struct vk_instance *_instance)
 
       pdevice->instance = instance;
       pdevice->dispatch_handle = physical_devices[i];
-      get_instance_proc_addr = instance->dispatch_table.GetInstanceProcAddr;
+      for (int heap = 0; heap < WRAPPER_DMA_HEAP_COUNT; heap++)
+         pdevice->dma_heap_fd[heap] = -1;
 
       vk_physical_device_dispatch_table_load(&pdevice->dispatch_table,
                                              get_instance_proc_addr,
@@ -297,18 +462,12 @@ VkResult enumerate_physical_device(struct vk_instance *_instance)
       supported_features->presentId = true;
       /* Do not fabricate core rasterization features here. The emulation
        * planner below advertises only features with an implementation. */
-      if (!wrapper_disable_placed) {
-        pdevice->vk.supported_extensions.EXT_map_memory_placed = true;
-        pdevice->vk.supported_extensions.KHR_map_memory2 = true;
-      	supported_features->memoryMapPlaced = true;
-      	supported_features->memoryUnmapReserve = true;
-      } else {
-        WRAPPER_LOG(info, "Disabling VK_EXT_map_memory_placed");
-      	pdevice->vk.supported_extensions.EXT_map_memory_placed = false;
-        pdevice->vk.supported_extensions.KHR_map_memory2 = false;
-      	supported_features->memoryMapPlaced = false;
-      	supported_features->memoryUnmapReserve = false;
-      }
+
+      /* Host-visible memory is backed by dma-bufs (wrapper_device_memory.c); the
+       * placed-map extension is only as good as that backing. */
+      const bool dmabuf_memory = wrapper_memory_init_physical(pdevice);
+
+      wrapper_plan_map_memory(pdevice, dmabuf_memory, wrapper_disable_placed != 0);
       /* Hidden capabilities cannot be inferred from a vendor ID, and exposing
        * a new extension can change client feature selection. Keep this generic
        * emulation opt-in and activate it only when the base driver lacks the
@@ -337,6 +496,7 @@ VkResult enumerate_physical_device(struct vk_instance *_instance)
                                wrapper_wsi_proc_addr, &_instance->alloc, -1,
                                NULL, &(struct wsi_device_options){});
       if (result != VK_SUCCESS) {
+         wrapper_memory_finish_physical(pdevice);
          vk_physical_device_finish(&pdevice->vk);
          vk_free(&_instance->alloc, pdevice);
          free(physical_devices);
@@ -355,18 +515,14 @@ VkResult enumerate_physical_device(struct vk_instance *_instance)
       pdevice->dispatch_table.GetPhysicalDeviceProperties2(
          pdevice->dispatch_handle, &pdevice->properties2);
 
+      pdevice->is_mali = wrapper_gpu_is_mali(pdevice->properties2.properties.vendorID,
+                                             pdevice->driver_properties.driverID,
+                                             pdevice->properties2.properties.deviceName);
+
       /* Raising the reported core version above the base ICD requires
-       * substantial lowering. Keep it opt-in and select it from the actual API
-       * gap, not from a vendor ID. */
-      pdevice->emulate_vulkan13 =
-         getenv("WRAPPER_EMULATE_VULKAN_1_3") &&
-         atoi(getenv("WRAPPER_EMULATE_VULKAN_1_3")) &&
-         pdevice->properties2.properties.apiVersion < VK_API_VERSION_1_3;
-      if (pdevice->emulate_vulkan13)
-         WRAPPER_LOG(info, "Lowering Vulkan 1.3 core calls for a %u.%u base driver "
-                           "(WRAPPER_EMULATE_VULKAN_1_3)",
-                     VK_API_VERSION_MAJOR(pdevice->properties2.properties.apiVersion),
-                     VK_API_VERSION_MINOR(pdevice->properties2.properties.apiVersion));
+       * substantial lowering. It is decided from the driver's own version and
+       * is never done for a driver that has 1.3 itself. */
+      pdevice->emulate_vulkan13 = wrapper_plan_vulkan13(pdevice);
          
       pdevice->dispatch_table.GetPhysicalDeviceMemoryProperties(
          pdevice->dispatch_handle, &pdevice->memory_properties);
@@ -433,40 +589,67 @@ VkResult enumerate_physical_device(struct vk_instance *_instance)
          pdevice->vk.supported_extensions.KHR_shader_float_controls = false;
       }
 
-      if (pdevice->driver_properties.driverID == VK_DRIVER_ID_ARM_PROPRIETARY) {
+      /* Arm Mali. The driver is asked first: what it has is used exactly as it
+       * reports it, and only what it lacks is made up here, with a log line each
+       * time, so a claim that nothing backs never goes unnoticed. */
+      if (pdevice->is_mali) {
+         const struct vk_features *base_f = &pdevice->base_supported_features;
+         const struct vk_device_extension_table *base_e = &pdevice->base_supported_extensions;
+         struct vk_device_extension_table *sup_e = &pdevice->vk.supported_extensions;
          bool is_dxvk = strstr(engine_name, "DXVK");
          bool is_vkd3d = strstr(engine_name, "vkd3d");
          bool is_d3d = is_dxvk || is_vkd3d;
          pdevice->is_vkd3d = is_vkd3d;
          if (is_d3d) {
-            WRAPPER_LOG(info, "Faking VK_EXT_robustness2 for engine '%s'", engine_name);
-            pdevice->vk.supported_extensions.EXT_robustness2 = true;
-            supported_features->robustBufferAccess2 = true;
-            supported_features->nullDescriptor = true;
-            if (is_dxvk && engine_version >= VK_MAKE_VERSION(2, 7, 0)) {
-               WRAPPER_LOG(info, "Faking VK_KHR_pipeline_library");
-               pdevice->vk.supported_extensions.KHR_pipeline_library = true;
+            if (!base_e->EXT_robustness2 || !base_f->robustBufferAccess2 ||
+                !base_f->nullDescriptor) {
+               WRAPPER_LOG(info, "Faking VK_EXT_robustness2 for engine '%s' "
+                                 "(driver: extension=%d robustBufferAccess2=%d nullDescriptor=%d)",
+                           engine_name, base_e->EXT_robustness2,
+                           base_f->robustBufferAccess2, base_f->nullDescriptor);
+               sup_e->EXT_robustness2 = true;
+               supported_features->robustBufferAccess2 = true;
+               supported_features->nullDescriptor = true;
             }
-            supported_features->extendedDynamicState = true;
-            supported_features->extendedDynamicState2 = true;
-            supported_features->dualSrcBlend = true;
-            supported_features->multiDrawIndirect = true;
+            if (is_dxvk && engine_version >= VK_MAKE_VERSION(2, 7, 0) &&
+                !base_e->KHR_pipeline_library) {
+               WRAPPER_LOG(info, "Faking VK_KHR_pipeline_library");
+               sup_e->KHR_pipeline_library = true;
+            }
+            if (!base_f->extendedDynamicState || !base_f->extendedDynamicState2) {
+               WRAPPER_LOG(info, "Faking extendedDynamicState/extendedDynamicState2 feature bits "
+                                 "(driver: eds=%d eds2=%d)",
+                           base_f->extendedDynamicState, base_f->extendedDynamicState2);
+               supported_features->extendedDynamicState = true;
+               supported_features->extendedDynamicState2 = true;
+            }
+            if (!base_f->dualSrcBlend) {
+               /* Not emulated: there is no way to blend with a second shader
+                * output without hardware support. Reported only so that the
+                * engine starts; SRC1 blend factors are undefined on this GPU. */
+               WRAPPER_LOG(info, "dualSrcBlend: the driver lacks it; reported to '%s' so it "
+                                 "starts, SRC1 blend factors are NOT emulated", engine_name);
+               supported_features->dualSrcBlend = true;
+            }
+            /* multiDrawIndirect is decided by the emulation planner. */
          }
-         /* Spoof both vertex_attribute_divisor extensions as supported. Mali r51
-          * exposes KHR (we forward that); r44 exposes neither, so we advertise
-          * it purely to get vkd3d past its requirement check. Advertising BOTH
-          * (rather than hiding KHR) is fine -- the device-side filter below
-          * forwards whichever alias the base driver actually has, and
-          * process_pnext_chain aliases the feature struct EXT<->KHR to match. */
-         WRAPPER_LOG(info, "Spoofing VK_EXT/KHR_vertex_attribute_divisor as supported");
-         pdevice->vk.supported_extensions.EXT_vertex_attribute_divisor = true;
-         pdevice->vk.supported_extensions.KHR_vertex_attribute_divisor = true;
-         WRAPPER_LOG(info, "Disabling VK_EXT_calibrated_timestamps");
-         pdevice->vk.supported_extensions.EXT_calibrated_timestamps = false;
+         /* The two names of the divisor extension are one extension: both are
+          * offered, the device-side filter forwards whichever alias the driver
+          * has and process_pnext_chain aliases the feature struct to match.
+          * Only a driver with neither (Mali r44) is spoofed, purely to get vkd3d
+          * past its requirement check. */
+         if (!base_e->EXT_vertex_attribute_divisor && !base_e->KHR_vertex_attribute_divisor)
+            WRAPPER_LOG(info, "Spoofing VK_EXT/KHR_vertex_attribute_divisor (driver has neither)");
+         sup_e->EXT_vertex_attribute_divisor = true;
+         sup_e->KHR_vertex_attribute_divisor = true;
+         if (base_e->EXT_calibrated_timestamps) {
+            WRAPPER_LOG(info, "Disabling VK_EXT_calibrated_timestamps");
+            sup_e->EXT_calibrated_timestamps = false;
+         }
          if (!is_d3d) {
             WRAPPER_LOG(info, "Disabling VK_EXT_extended_dynamic_state and VK_EXT_extended_dynamic_state2");
-            pdevice->vk.supported_extensions.EXT_extended_dynamic_state = false;
-            pdevice->vk.supported_extensions.EXT_extended_dynamic_state2 = false;
+            sup_e->EXT_extended_dynamic_state = false;
+            sup_e->EXT_extended_dynamic_state2 = false;
          }
       }
 
@@ -511,24 +694,6 @@ VkResult enumerate_physical_device(struct vk_instance *_instance)
             pdevice->vk.supported_extensions.KHR_push_descriptor = true;
          }
       }
-if (wrapper_dmaheap_cached == -1)
-         wrapper_dmaheap_cached = getenv("WRAPPER_DMAHEAP_CACHED") && atoi(getenv("WRAPPER_DMAHEAP_CACHED"));
-
-      if (wrapper_dmaheap_cached)
-         pdevice->dma_heap_fd = open("/dev/dma_heap/system", O_RDONLY | O_CLOEXEC);
-      else
-         pdevice->dma_heap_fd = open("/dev/dma_heap/system-uncached", O_RDONLY | O_CLOEXEC);
-         
-      if (pdevice->dma_heap_fd < 0) {
-         /* WRAPPER_LOG() stringifies its first argument: the quoted "info" never
-          * matched a log level, so this message could not be switched on. */
-         WRAPPER_LOG(info, "dmabuf heap not found, falling back to /dev/ion");
-         pdevice->dma_heap_fd = open("/dev/ion", O_RDONLY | O_CLOEXEC);
-      }
-
-      char *wrapper_resource_type = getenv("WRAPPER_RESOURCE_TYPE");
-
-      pdevice->resource_type = wrapper_resource_type ? wrapper_resource_type : "auto";
 
       /* Compute the final feature plan only after native capabilities,
        * extension filtering and per-driver policy have settled. */
@@ -545,8 +710,7 @@ if (wrapper_dmaheap_cached == -1)
 void destroy_physical_device(struct vk_physical_device *pdevice) {
    VK_FROM_HANDLE(wrapper_physical_device, wpdevice,
                   vk_physical_device_to_handle(pdevice));
-   if (wpdevice->dma_heap_fd != -1)
-      close(wpdevice->dma_heap_fd);
+   wrapper_memory_finish_physical(wpdevice);
    wsi_device_finish(pdevice->wsi_device, &pdevice->instance->alloc);
    vk_physical_device_finish(pdevice);
    vk_free(&pdevice->instance->alloc, pdevice);
@@ -577,7 +741,7 @@ wrapper_GetPhysicalDeviceFeatures2(VkPhysicalDevice physicalDevice,
    VK_FROM_HANDLE(wrapper_physical_device, pdevice, physicalDevice);
    vk_common_GetPhysicalDeviceFeatures2(physicalDevice, pFeatures);
 
-   if (pdevice->driver_properties.driverID == VK_DRIVER_ID_ARM_PROPRIETARY &&
+   if (pdevice->is_mali &&
        pdevice->vk.supported_extensions.EXT_robustness2) {
       vk_foreach_struct(s, pFeatures->pNext) {
          if (s->sType == VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_ROBUSTNESS_2_FEATURES_EXT) {
@@ -736,6 +900,15 @@ wrapper_GetPhysicalDeviceProperties2(VkPhysicalDevice physicalDevice,
             pdevice->dispatch_handle, &p2);
          ((VkPhysicalDeviceVertexAttributeDivisorPropertiesEXT *)prop)->maxVertexAttribDivisor =
             khr_vad.maxVertexAttribDivisor;
+         break;
+      }
+      case VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MULTI_DRAW_PROPERTIES_EXT:
+      {
+         /* Only when the wrapper stands in for VK_EXT_multi_draw; a driver that
+          * has the extension already filled in its own limit. */
+         if (pdevice->emu.multi_draw_ext)
+            ((VkPhysicalDeviceMultiDrawPropertiesEXT *)prop)->maxMultiDrawCount =
+               WRAPPER_CONFIG_MULTI_DRAW_EXT_MAX_COUNT;
          break;
       }
       case VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MAP_MEMORY_PLACED_PROPERTIES_EXT:

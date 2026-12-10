@@ -5,6 +5,7 @@
 #include <string.h>
 
 #include "wrapper_private.h"
+#include "wrapper_config.h"
 #include "wrapper_log.h"
 #include "graphicsenv_hook.hpp"
 #include "wrapper_entrypoints.h"
@@ -12,6 +13,7 @@
 #include "vk_common_entrypoints.h"
 #include "vk_dispatch_table.h"
 #include "vk_extensions.h"
+#include "util/macros.h"
 
 const struct vk_instance_extension_table wrapper_instance_extensions = {
    .KHR_get_surface_capabilities2 = true,
@@ -325,6 +327,46 @@ set_wrapper_required_extensions(const struct vk_instance *instance,
    *enable_extension_count = count;
 }
 
+/* Does the native driver have at least one Arm Mali GPU? An instance with none
+ * is refused (VK_ERROR_INCOMPATIBLE_DRIVER), so a wrapper that ends up in front
+ * of another vendor's driver fails at once instead of half working. An instance
+ * that sees no GPU at all is left alone: there is nothing to refuse. */
+static bool
+wrapper_instance_has_mali_gpu(const struct wrapper_instance *instance)
+{
+   VkPhysicalDevice devices[16];
+   uint32_t count = 0;
+   VkResult result;
+
+   if (!instance->dispatch_table.EnumeratePhysicalDevices)
+      return true;
+
+   result = instance->dispatch_table.EnumeratePhysicalDevices(instance->dispatch_handle,
+                                                              &count, NULL);
+   if (result != VK_SUCCESS || count == 0)
+      return true;
+
+   if (count > ARRAY_SIZE(devices))
+      count = ARRAY_SIZE(devices);
+   result = instance->dispatch_table.EnumeratePhysicalDevices(instance->dispatch_handle,
+                                                              &count, devices);
+   if (result != VK_SUCCESS && result != VK_INCOMPLETE)
+      return true;
+
+   for (uint32_t i = 0; i < count; i++) {
+      char name[VK_MAX_PHYSICAL_DEVICE_NAME_SIZE];
+
+      if (wrapper_native_gpu_is_mali(get_instance_proc_addr, instance->dispatch_handle,
+                                     devices[i], name, sizeof(name))) {
+         WRAPPER_LOG(info, "GPU '%s': Arm Mali", name);
+         return true;
+      }
+      WRAPPER_LOG(info, "GPU '%s' is not an Arm Mali GPU", name);
+   }
+
+   return false;
+}
+
 VKAPI_ATTR VkResult VKAPI_CALL
 wrapper_CreateInstance(const VkInstanceCreateInfo *pCreateInfo,
                        const VkAllocationCallbacks *pAllocator,
@@ -489,6 +531,22 @@ wrapper_CreateInstance(const VkInstanceCreateInfo *pCreateInfo,
       return vk_error(NULL, result);
    }
 
+   vk_instance_dispatch_table_load(&instance->dispatch_table,
+                                   get_instance_proc_addr,
+                                   instance->dispatch_handle);
+
+   /* Only Arm Mali GPUs are served (WRAPPER_CONFIG_MALI_ONLY). */
+   if (WRAPPER_CONFIG_MALI_ONLY && !wrapper_instance_has_mali_gpu(instance)) {
+      PFN_vkDestroyInstance destroy_driver_instance = instance->dispatch_table.DestroyInstance;
+
+      WRAPPER_LOG(error, "No Arm Mali GPU found: this wrapper works with Arm Mali GPUs only");
+      if (destroy_driver_instance)
+         destroy_driver_instance(instance->dispatch_handle, pAllocator);
+      vk_instance_finish(&instance->vk);
+      vk_free2(vk_default_allocator(), pAllocator, instance);
+      return vk_error(NULL, VK_ERROR_INCOMPATIBLE_DRIVER);
+   }
+
    /* vkCreateDebugUtilsMessengerEXT is an extension command.  This wrapper
     * deliberately hides VK_EXT_debug_utils from applications (see
     * wrapper_vulkan_init), so a non-NULL proc address returned by a layer is
@@ -507,10 +565,6 @@ wrapper_CreateInstance(const VkInstanceCreateInfo *pCreateInfo,
       WRAPPER_LOG(info, "Skipping debug messenger: VK_EXT_debug_utils is not enabled");
    }
    
-   vk_instance_dispatch_table_load(&instance->dispatch_table,
-                                   get_instance_proc_addr,
-                                   instance->dispatch_handle);
-
    *pInstance = wrapper_instance_to_handle(instance);
 
    return VK_SUCCESS;

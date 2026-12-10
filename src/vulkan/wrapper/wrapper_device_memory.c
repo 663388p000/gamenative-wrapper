@@ -1,17 +1,62 @@
+/*
+ * Device memory -- dma-buf only.
+ *
+ * The wrapper owns the CPU side of host-visible memory so that it can give the
+ * application what the driver can not: VK_EXT_map_memory_placed (a mapping at an
+ * address the application picks) and, on the cached heap, memory the CPU can
+ * read at full speed.
+ *
+ *   vkAllocateMemory   host-visible type, no import / export structure
+ *                      1. allocate a dma-buf from a dma-heap (or legacy ION)
+ *                      2. import it into the driver (VK_EXT_external_memory_dma_buf)
+ *                      3. remember dma-buf fd + driver handle in a hash table
+ *   vkMapMemory*       the wrapper maps the fd itself: placed mappings with
+ *                      MAP_FIXED, ordinary ones once per allocation (kept after
+ *                      vkUnmapMemory and reused), never through the driver
+ *   vkFlush / vkInvalidateMappedMemoryRanges
+ *                      CPU cache maintenance on the range when the memory is
+ *                      cached and not coherent (dc cvac / dc civac from EL0)
+ *   vkFreeMemory       unmap, free the driver's import, close the fd
+ *
+ * Every other allocation -- device-local, a swapchain image, anything imported
+ * or exported, an allocation the dma-buf route could not do -- is the driver's.
+ * AHardwareBuffer and opaque-fd backed allocations no longer exist: a dma-buf is
+ * the only backend.
+ *
+ * Locking: memory_mutex covers the hash table and the list, nothing else, and is
+ * never held across a system call or a driver call. The CPU mapping of one
+ * allocation has its own lock, so threads working on different allocations never
+ * wait for each other.
+ */
+
 #include "wrapper_private.h"
+#include "wrapper_config.h"
 #include "wrapper_log.h"
 #include "wrapper_entrypoints.h"
-#include "vk_common_entrypoints.h"
 #include "util/os_file.h"
 #include "vk_util.h"
 
-#include <android/hardware_buffer.h>
-#include <vndk/hardware_buffer.h>
 #include <sys/mman.h>
 #include <sys/ioctl.h>
 #include <linux/dma-heap.h>
 #include <fcntl.h>
 #include <errno.h>
+#include <time.h>
+#include <unistd.h>
+
+#define MEM_STAT_ADD(dev, field, n) \
+   __atomic_fetch_add(&(dev)->memory_stats.field, (uint64_t)(n), __ATOMIC_RELAXED)
+
+/* Diagnostics only: keep the largest value seen (no ordering needed). */
+#define MEM_STAT_MAX(dev, field, v)                                              \
+   do {                                                                          \
+      uint64_t _new = (uint64_t)(v);                                             \
+      uint64_t _old = __atomic_load_n(&(dev)->memory_stats.field, __ATOMIC_RELAXED); \
+      while (_new > _old &&                                                      \
+             !__atomic_compare_exchange_n(&(dev)->memory_stats.field, &_old, _new, \
+                                          true, __ATOMIC_RELAXED, __ATOMIC_RELAXED)) \
+         ;                                                                       \
+   } while (0)
 
 static int
 safe_ioctl(int fd, unsigned long request, void *arg)
@@ -36,6 +81,8 @@ dma_heap_alloc(int heap_fd, size_t size) {
 
    return alloc_data.fd;
 }
+
+/* ------------------------------------------------------------ legacy ION */
 
 // https://cs.android.com/android/kernel/superproject/+/common-android-4.9:common/drivers/staging/android/uapi/ion.h
 struct ion_allocation_data_1 {
@@ -157,53 +204,328 @@ ion_heap_alloc(int heap_fd, size_t size) {
    return fd_data.fd;
 }
 
-static int
-wrapper_dmabuf_alloc(struct wrapper_device *device, size_t size)
+/* ------------------------------------------------------------- utilities */
+
+static uint64_t
+mem_now_us(void)
 {
-   int fd;
+   struct timespec ts;
 
-   fd = dma_heap_alloc(device->physical->dma_heap_fd, size);
-
-   if (fd < 0)
-      fd = ion_heap_alloc(device->physical->dma_heap_fd, size);
-
-   return fd;
+   clock_gettime(CLOCK_MONOTONIC, &ts);
+   return (uint64_t)ts.tv_sec * 1000000u + (uint64_t)ts.tv_nsec / 1000u;
 }
 
-uint32_t
-wrapper_select_device_memory_type(struct wrapper_device *device,
-                                  VkMemoryPropertyFlags flags) {
-   VkPhysicalDeviceMemoryProperties *props =
-      &device->physical->memory_properties;
-   int idx;
+static size_t
+mem_page_size(void)
+{
+   static size_t page;
+   size_t p = __atomic_load_n(&page, __ATOMIC_RELAXED);
 
-   for (idx = 0; idx < props->memoryTypeCount; idx ++) {
-      if (props->memoryTypes[idx].propertyFlags & flags) {
+   if (!p) {
+      long v = sysconf(_SC_PAGESIZE);
+      p = v > 0 ? (size_t)v : 4096;
+      __atomic_store_n(&page, p, __ATOMIC_RELAXED);
+   }
+   return p;
+}
+
+static size_t
+mem_align_up(size_t value, size_t align)
+{
+   return (value + align - 1) & ~(align - 1);
+}
+
+/* Memory from the uncached slot comes from /dev/ion on a kernel without dma-heap. */
+static int
+mem_heap_alloc(const struct wrapper_physical_device *pdev, int slot, size_t size)
+{
+   const int heap = pdev->dma_heap_fd[slot];
+
+   if (heap < 0)
+      return -1;
+   if (pdev->dma_heap_is_ion && slot == WRAPPER_DMA_HEAP_UNCACHED)
+      return ion_heap_alloc(heap, size);
+   return dma_heap_alloc(heap, size);
+}
+
+/* ------------------------------------------------- CPU cache maintenance */
+
+#if defined(__aarch64__)
+
+static size_t
+mem_dcache_line(void)
+{
+   static size_t line;
+   size_t l = __atomic_load_n(&line, __ATOMIC_RELAXED);
+
+   if (!l) {
+      uint64_t ctr;
+
+      /* CTR_EL0.DminLine: log2 of the smallest data cache line, in words */
+      __asm__ volatile("mrs %0, ctr_el0" : "=r"(ctr));
+      l = (size_t)4 << ((ctr >> 16) & 0xf);
+      __atomic_store_n(&line, l, __ATOMIC_RELAXED);
+   }
+   return l;
+}
+
+/* Write dirty lines back to memory: what the CPU wrote becomes visible to the GPU. */
+static void
+mem_cache_clean(const void *start, size_t len)
+{
+   const size_t line = mem_dcache_line();
+   const uintptr_t end = (uintptr_t)start + len;
+   uintptr_t p = (uintptr_t)start & ~(uintptr_t)(line - 1);
+
+   for (; p < end; p += line)
+      __asm__ volatile("dc cvac, %0" : : "r"(p) : "memory");
+   __asm__ volatile("dsb sy" : : : "memory");
+}
+
+/* Write back and drop the lines: the next CPU read fetches what the GPU wrote.
+ * (EL0 may not issue a plain invalidate, "dc ivac"; clean+invalidate is the
+ * one EL0 can do and it only differs for lines the CPU left dirty.) */
+static void
+mem_cache_clean_invalidate(const void *start, size_t len)
+{
+   const size_t line = mem_dcache_line();
+   const uintptr_t end = (uintptr_t)start + len;
+   uintptr_t p = (uintptr_t)start & ~(uintptr_t)(line - 1);
+
+   for (; p < end; p += line)
+      __asm__ volatile("dc civac, %0" : : "r"(p) : "memory");
+   __asm__ volatile("dsb sy" : : : "memory");
+}
+
+#else /* not arm64: nothing in the CPU caches the GPU could miss */
+
+static void
+mem_cache_clean(const void *start, size_t len)
+{
+   (void)start;
+   (void)len;
+   __sync_synchronize();
+}
+
+static void
+mem_cache_clean_invalidate(const void *start, size_t len)
+{
+   mem_cache_clean(start, len);
+}
+
+#endif
+
+/* ------------------------------------------------------ physical device */
+
+bool
+wrapper_memory_init_physical(struct wrapper_physical_device *pdevice)
+{
+   int *heap = pdevice->dma_heap_fd;
+
+   for (int i = 0; i < WRAPPER_DMA_HEAP_COUNT; i++)
+      heap[i] = -1;
+   pdevice->dma_heap_is_ion = false;
+
+   /* Write-combined CPU mapping: nothing to maintain, safe for every type. */
+   heap[WRAPPER_DMA_HEAP_UNCACHED] = open("/dev/dma_heap/system-uncached", O_RDONLY | O_CLOEXEC);
+
+   /* Cached CPU mapping: only ever used with the maintenance in this file. */
+   if (WRAPPER_CONFIG_DMABUF_CACHED_HEAP)
+      heap[WRAPPER_DMA_HEAP_CACHED] = open("/dev/dma_heap/system", O_RDONLY | O_CLOEXEC);
+
+   if (heap[WRAPPER_DMA_HEAP_UNCACHED] < 0) {
+      int ion = open("/dev/ion", O_RDONLY | O_CLOEXEC);
+
+      if (ion >= 0) {
+         heap[WRAPPER_DMA_HEAP_UNCACHED] = ion;
+         pdevice->dma_heap_is_ion = true;   /* applies to the uncached slot only */
+      }
+   }
+
+   WRAPPER_LOG(info, "dma-buf heaps: uncached=%s cached=%s",
+               heap[WRAPPER_DMA_HEAP_UNCACHED] < 0 ? "none" :
+               pdevice->dma_heap_is_ion ? "/dev/ion" : "system-uncached",
+               heap[WRAPPER_DMA_HEAP_CACHED] < 0 ? "none" : "system");
+
+   if (heap[WRAPPER_DMA_HEAP_UNCACHED] < 0) {
+      /* Coherent types need the uncached mapping; without it there is nothing
+       * the wrapper can safely back. */
+      WRAPPER_LOG(info, "No uncached dma-buf heap: host-visible memory stays with the driver");
+      return false;
+   }
+
+   if (!pdevice->base_supported_extensions.EXT_external_memory_dma_buf ||
+       !pdevice->base_supported_extensions.KHR_external_memory_fd) {
+      WRAPPER_LOG(info, "Driver can not import dma-bufs: host-visible memory stays with the driver");
+      return false;
+   }
+
+   return true;
+}
+
+void
+wrapper_memory_finish_physical(struct wrapper_physical_device *pdevice)
+{
+   for (int i = 0; i < WRAPPER_DMA_HEAP_COUNT; i++) {
+      if (pdevice->dma_heap_fd[i] >= 0)
+         close(pdevice->dma_heap_fd[i]);
+      pdevice->dma_heap_fd[i] = -1;
+   }
+}
+
+/* -------------------------------------------------------------- device */
+
+bool
+wrapper_memory_init_device(struct wrapper_device *device)
+{
+   const char *bypass = getenv(WRAPPER_ENV_BYPASS_SWAPCHAIN_PLACED);
+
+   simple_mtx_init(&device->memory_mutex, mtx_plain);
+   device->memory_table = _mesa_hash_table_u64_create(NULL);
+   device->memory_count = 0;
+   device->memory_bypass_wsi = bypass && atoi(bypass) != 0;
+   return device->memory_table != NULL;
+}
+
+/* One record, found by the driver's handle. The mutex is held for the table
+ * operation only. */
+static struct wrapper_device_memory *
+mem_lookup(struct wrapper_device *device, VkDeviceMemory handle)
+{
+   struct wrapper_device_memory *mem;
+
+   /* Most calls come for memory the driver owns; skip the lock when the wrapper
+    * has no allocation at all. A thread can only be asking about its own
+    * allocation, which it made before it asks. */
+   if (!device->memory_table || handle == VK_NULL_HANDLE ||
+       __atomic_load_n(&device->memory_count, __ATOMIC_ACQUIRE) == 0)
+      return NULL;
+
+   simple_mtx_lock(&device->memory_mutex);
+   mem = _mesa_hash_table_u64_search(device->memory_table, (uint64_t)handle);
+   simple_mtx_unlock(&device->memory_mutex);
+   MEM_STAT_ADD(device, lookups, 1);
+   return mem;
+}
+
+/* vkFreeMemory: the record leaves the table and the list; the caller owns it. */
+static struct wrapper_device_memory *
+mem_take(struct wrapper_device *device, VkDeviceMemory handle)
+{
+   struct wrapper_device_memory *mem;
+
+   if (!device->memory_table || handle == VK_NULL_HANDLE ||
+       __atomic_load_n(&device->memory_count, __ATOMIC_ACQUIRE) == 0)
+      return NULL;
+
+   simple_mtx_lock(&device->memory_mutex);
+   mem = _mesa_hash_table_u64_search(device->memory_table, (uint64_t)handle);
+   if (mem) {
+      _mesa_hash_table_u64_remove(device->memory_table, (uint64_t)handle);
+      list_del(&mem->link);
+      __atomic_store_n(&device->memory_count, device->memory_count - 1, __ATOMIC_RELEASE);
+      device->memory_stats.live_bytes -= mem->alloc_size;
+   }
+   simple_mtx_unlock(&device->memory_mutex);
+   return mem;
+}
+
+static void
+mem_drop_mapping_locked(struct wrapper_device_memory *mem)
+{
+   if (mem->map_address) {
+      munmap(mem->map_address, mem->map_size);
+      mem->map_address = NULL;
+   }
+   mem->map_size = 0;
+   mem->map_offset = 0;
+   mem->map_placed = false;
+}
+
+/* The record is already out of the table. free_alloc is the allocator of the
+ * vkFreeMemory call (NULL at device teardown: the allocation's own is used). */
+static void
+mem_release(struct wrapper_device *device, struct wrapper_device_memory *mem,
+            const VkAllocationCallbacks *free_alloc, bool free_driver_memory)
+{
+   mem_drop_mapping_locked(mem);   /* freeing memory unmaps it */
+
+   if (free_driver_memory && device->dispatch_handle != VK_NULL_HANDLE &&
+       mem->dispatch_handle != VK_NULL_HANDLE)
+      device->dispatch_table.FreeMemory(device->dispatch_handle, mem->dispatch_handle, free_alloc);
+
+   if (mem->fd >= 0)
+      close(mem->fd);
+
+   simple_mtx_destroy(&mem->lock);
+   /* the allocator the record was made with, as the allocation callbacks require */
+   vk_free2(&device->vk.alloc, mem->alloc, mem);
+}
+
+static void
+mem_log_summary(struct wrapper_device *device)
+{
+   const struct wrapper_memory_stats *s = &device->memory_stats;
+
+   if (!WRAPPER_CONFIG_MEMORY_DIAG_LOG)
+      return;
+   if (!s->allocs && !s->passthrough && !s->fallbacks && !s->maps)
+      return;
+
+   WRAPPER_LOG(info,
+      "memory: dma-buf allocations %llu (%llu MiB, peak %llu MiB live), freed %llu, "
+      "driver-direct host-visible %llu, dma-buf route failed %llu",
+      (unsigned long long)s->allocs, (unsigned long long)(s->alloc_bytes >> 20),
+      (unsigned long long)(s->peak_bytes >> 20), (unsigned long long)s->frees,
+      (unsigned long long)s->passthrough, (unsigned long long)s->fallbacks);
+   WRAPPER_LOG(info,
+      "memory: allocate+import %llu us in total, slowest %llu us, %llu above %u us",
+      (unsigned long long)s->alloc_us, (unsigned long long)s->slowest_us,
+      (unsigned long long)s->slow_allocs, (unsigned)WRAPPER_CONFIG_MEMORY_SLOW_ALLOC_US);
+   WRAPPER_LOG(info,
+      "memory: maps %llu (%llu reused a kept mapping), unmaps %llu, "
+      "flushes %llu (%llu KiB), invalidates %llu (%llu KiB), table lookups %llu",
+      (unsigned long long)s->maps, (unsigned long long)s->map_reuse,
+      (unsigned long long)s->unmaps,
+      (unsigned long long)s->flushes, (unsigned long long)(s->flush_bytes >> 10),
+      (unsigned long long)s->invalidates, (unsigned long long)(s->invalidate_bytes >> 10),
+      (unsigned long long)s->lookups);
+}
+
+/* vkDestroyDevice. Memory the application leaked is freed here, before the
+ * driver device goes. */
+void
+wrapper_device_memory_destroy_all(struct wrapper_device *device)
+{
+   if (!device->memory_table)
+      return;
+
+   for (;;) {
+      struct wrapper_device_memory *mem = NULL;
+
+      simple_mtx_lock(&device->memory_mutex);
+      if (!list_is_empty(&device->device_memory_list)) {
+         mem = list_first_entry(&device->device_memory_list,
+                                struct wrapper_device_memory, link);
+         _mesa_hash_table_u64_remove(device->memory_table, (uint64_t)mem->dispatch_handle);
+         list_del(&mem->link);
+         device->memory_count--;
+         device->memory_stats.live_bytes -= mem->alloc_size;
+      }
+      simple_mtx_unlock(&device->memory_mutex);
+
+      if (!mem)
          break;
-      }
+      mem_release(device, mem, NULL, true);
    }
-   return idx < props->memoryTypeCount ? idx : UINT32_MAX;
+
+   mem_log_summary(device);
+
+   _mesa_hash_table_u64_destroy(device->memory_table);
+   device->memory_table = NULL;
+   simple_mtx_destroy(&device->memory_mutex);
 }
 
-static uint32_t
-wrapper_select_allowed_device_memory_type(struct wrapper_device *device,
-                                          uint32_t allowed_type_bits,
-                                          VkMemoryPropertyFlags flags) {
-   VkPhysicalDeviceMemoryProperties *props =
-      &device->physical->memory_properties;
-   int idx;
-
-   for (idx = 0; idx < props->memoryTypeCount; idx++) {
-      if (!(allowed_type_bits & (1U << idx))) {
-         continue;
-      }
-
-      if (props->memoryTypes[idx].propertyFlags & flags) {
-         return idx;
-      }
-   }
-   return UINT32_MAX;
-}
 
 /* Removes the first struct of type `sType` from the pNext chain of `alloc_info`
  * (a private copy of the application's VkMemoryAllocateInfo).
@@ -244,513 +566,347 @@ unlink_memory_alloc_info_pnext(VkMemoryAllocateInfo *alloc_info, VkStructureType
    }
 }
 
-static VkResult check_dedicated_allocate_info_for(struct wrapper_device *device,
-                                              const VkMemoryDedicatedAllocateInfo *memory_dedicated_info,
-                                              VkExternalMemoryHandleTypeFlags handle_types) {
-   if (!memory_dedicated_info) {
-      return VK_SUCCESS;
-   }
+/* ----------------------------------------------------- classification */
 
-   if (memory_dedicated_info->image != VK_NULL_HANDLE) {
-      struct wrapper_image *img = get_wrapper_image_from_handle_locked(
-         device, memory_dedicated_info->image);
-      if (img && img->handle_types && !(img->handle_types & handle_types)) {
-         // Shouldn't happen anymore
-         WRAPPER_LOG(error, "Dedicated image handle type mismatch (0x%x vs required 0x%x)",
-                     img ? img->handle_types : 0, handle_types);
-         return VK_ERROR_INVALID_EXTERNAL_HANDLE;
-      }
-   }
-
-   if (memory_dedicated_info->buffer != VK_NULL_HANDLE) {
-      struct wrapper_buffer *buf = get_wrapper_buffer_from_handle_locked(
-         device, memory_dedicated_info->buffer);
-      if (buf && buf->handle_types && !(buf->handle_types & handle_types)) {
-         // Shouldn't happen anymore
-         WRAPPER_LOG(error, "Dedicated buffer handle type mismatch (0x%x vs required 0x%x)",
-                     buf ? buf->handle_types : 0, handle_types);
-         return VK_ERROR_INVALID_EXTERNAL_HANDLE;
-      }
-   }
-
-   return VK_SUCCESS;
-}
-
-static VkResult
-wrapper_allocate_memory_dmaheap(struct wrapper_device *device,
-                                const VkMemoryAllocateInfo* pAllocateInfo,
-                                const VkAllocationCallbacks* pAllocator,
-                                VkDeviceMemory* pMemory,
-                                int *out_fd) {
-   VkImportMemoryFdInfoKHR import_fd_info;
-   VkMemoryAllocateInfo allocate_info;
-   VkResult result;
-   int import_fd;
-
-   *out_fd = wrapper_dmabuf_alloc(device, pAllocateInfo->allocationSize);
-   if (*out_fd < 0)
-      return VK_ERROR_INVALID_EXTERNAL_HANDLE;
-
-   VkMemoryFdPropertiesKHR memory_fd_props = {
-      .sType = VK_STRUCTURE_TYPE_MEMORY_FD_PROPERTIES_KHR,
-      .pNext = NULL,
-   };
-   result = device->dispatch_table.GetMemoryFdPropertiesKHR(
-      device->dispatch_handle, VK_EXTERNAL_MEMORY_HANDLE_TYPE_DMA_BUF_BIT_EXT,
-         *out_fd, &memory_fd_props);
-
-   if (result != VK_SUCCESS) {
-      WRAPPER_LOG(error, "Failed to get memory fd properties, res %d", result);
-      return VK_ERROR_INVALID_EXTERNAL_HANDLE;
-   }
-   
-   uint32_t memory_type_index = wrapper_select_allowed_device_memory_type(device,
-      memory_fd_props.memoryTypeBits,
-      VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT |
-      VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT |
-      VK_MEMORY_PROPERTY_HOST_COHERENT_BIT);
-
-   if (memory_type_index == UINT32_MAX) {
-      WRAPPER_LOG(error, "No compatible memory type found for fd %d", *out_fd);
-      return VK_ERROR_INVALID_EXTERNAL_HANDLE;
-   }
-
-   const VkMemoryDedicatedAllocateInfo *memory_dedicated_info =
-      vk_find_struct_const(pAllocateInfo->pNext, MEMORY_DEDICATED_ALLOCATE_INFO);
-   result = check_dedicated_allocate_info_for(
-      device, memory_dedicated_info, VK_EXTERNAL_MEMORY_HANDLE_TYPE_DMA_BUF_BIT_EXT);
-   if (result != VK_SUCCESS) {
-      return result;
-   }
-
-   /* A failed dup used to be handed to the driver as fd -1. */
-   import_fd = os_dupfd_cloexec(*out_fd);
-   if (import_fd < 0) {
-      WRAPPER_LOG(error, "Failed to duplicate dmabuf fd %d, errno=%d", *out_fd, errno);
-      return VK_ERROR_OUT_OF_HOST_MEMORY;
-   }
-
-   import_fd_info = (VkImportMemoryFdInfoKHR) {
-      .sType = VK_STRUCTURE_TYPE_IMPORT_MEMORY_FD_INFO_KHR,
-      .pNext = pAllocateInfo->pNext,
-      .fd = import_fd,
-      .handleType = VK_EXTERNAL_MEMORY_HANDLE_TYPE_DMA_BUF_BIT_EXT,
-   };
-   allocate_info = *pAllocateInfo;
-   allocate_info.pNext = &import_fd_info;
-   allocate_info.memoryTypeIndex = memory_type_index;
-
-   result = device->dispatch_table.AllocateMemory(
-      device->dispatch_handle, &allocate_info,
-         pAllocator, pMemory);
-
-   if (result != VK_SUCCESS) {
-      WRAPPER_LOG(error, "Failed to import dmaheap memory, res %d", result);
-      /* A failed import leaves the fd with us. The output handle is undefined
-       * after a failed call; the caller frees whatever it holds. */
-      close(import_fd);
-      *pMemory = VK_NULL_HANDLE;
-   }
-
-   return result;
-}
-
-static VkResult
-wrapper_allocate_memory_opaque_fd(struct wrapper_device *device,
-								  const VkMemoryAllocateInfo *pAllocateInfo,
-								  const VkAllocationCallbacks *pAllocator,
-								  VkDeviceMemory *pMemory,
-								  int *out_fd)
+/* The heap a host-visible memory type is backed from, and whether the flush /
+ * invalidate calls of the type have CPU caches to maintain. */
+static bool
+mem_classify(const struct wrapper_physical_device *pdev, uint32_t type_index,
+             int *slot, bool *maintain)
 {
-   VkResult result;
-   VkMemoryAllocateInfo allocate_info;
+   const VkMemoryPropertyFlags f = pdev->memory_properties.memoryTypes[type_index].propertyFlags;
+   const bool coherent = (f & VK_MEMORY_PROPERTY_HOST_COHERENT_BIT) != 0;
+   const bool cached = (f & VK_MEMORY_PROPERTY_HOST_CACHED_BIT) != 0;
 
-   const VkMemoryDedicatedAllocateInfo *memory_dedicated_info =
-      vk_find_struct_const(pAllocateInfo->pNext, MEMORY_DEDICATED_ALLOCATE_INFO);
-   result = check_dedicated_allocate_info_for(
-      device, memory_dedicated_info, VK_EXTERNAL_MEMORY_HANDLE_TYPE_OPAQUE_FD_BIT);
-   if (result != VK_SUCCESS) {
-      return result;
+   if (!(f & VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT))
+      return false;
+
+   /* Cached CPU memory the application has to flush / invalidate itself. A type
+    * that claims to be coherent is only given a cached mapping when the switch
+    * says the GPU snoops the CPU caches. */
+   if (WRAPPER_CONFIG_DMABUF_CACHED_HEAP && cached &&
+       pdev->dma_heap_fd[WRAPPER_DMA_HEAP_CACHED] >= 0 &&
+       (!coherent || WRAPPER_CONFIG_DMABUF_CACHED_HEAP_FOR_COHERENT)) {
+      *slot = WRAPPER_DMA_HEAP_CACHED;
+      *maintain = !coherent;
+      return true;
    }
 
-   VkExportMemoryAllocateInfo export_memory_info = {
-      .sType = VK_STRUCTURE_TYPE_EXPORT_MEMORY_ALLOCATE_INFO,
-      .pNext = NULL,
-      .handleTypes = VK_EXTERNAL_MEMORY_HANDLE_TYPE_OPAQUE_FD_BIT,
-   };
-
-   allocate_info = *pAllocateInfo;
-   allocate_info.pNext = &export_memory_info;
-
-   result = device->dispatch_table.AllocateMemory(device->dispatch_handle,
-   												  &allocate_info,
-   												  pAllocator,
-   												  pMemory);
-
-   if (result != VK_SUCCESS) {
-      WRAPPER_LOG(error, "Failed to allocate opaque fd memory, res %d", result);
-      /* undefined after a failed call; the caller frees whatever it holds */
-      *pMemory = VK_NULL_HANDLE;
-      return result;
+   if (pdev->dma_heap_fd[WRAPPER_DMA_HEAP_UNCACHED] >= 0) {
+      *slot = WRAPPER_DMA_HEAP_UNCACHED;
+      *maintain = false;
+      return true;
    }
 
-   VkMemoryGetFdInfoKHR get_memory_fd = {
-      .sType = VK_STRUCTURE_TYPE_MEMORY_GET_FD_INFO_KHR,
-      .pNext = NULL,
-      .memory = *pMemory,
-      .handleType = VK_EXTERNAL_MEMORY_HANDLE_TYPE_OPAQUE_FD_BIT,
-   };
-
-   /* Fetch into a local: after a failed call the output is undefined, and
-    * *out_fd is closed by the caller's cleanup whenever it is not -1. */
-   int fd = -1;
-
-   result = device->dispatch_table.GetMemoryFdKHR(device->dispatch_handle,
-   							    &get_memory_fd,
-   							    &fd);
-
-   if (result != VK_SUCCESS || fd < 0) {
-      WRAPPER_LOG(error, "Failed to get opaque fd, res %d", result);
-      return VK_ERROR_INVALID_EXTERNAL_HANDLE;
-   }
-
-   *out_fd = fd;
-
-   return VK_SUCCESS;
+   return false;
 }
 
-static VkResult
-wrapper_allocate_memory_ahardware_buffer(struct wrapper_device *device,
-                                         const VkMemoryAllocateInfo* pAllocateInfo,
-                                         const VkAllocationCallbacks* pAllocator,
-                                         VkDeviceMemory* pMemory,
-                                         AHardwareBuffer **pAHardwareBuffer) {
-   VkExportMemoryAllocateInfo export_memory_info;
-   VkMemoryAllocateInfo allocate_info;
-   VkResult result;
+/* The driver memory type the dma-buf is imported as: the type the application
+ * asked for whenever the driver accepts the buffer as that type (then the
+ * allocation is exactly what the application's resources were sized for), the
+ * closest type it does accept otherwise. */
+static uint32_t
+mem_pick_import_type(const struct wrapper_physical_device *pdev, uint32_t allowed_bits,
+                     uint32_t requested)
+{
+   const VkPhysicalDeviceMemoryProperties *p = &pdev->memory_properties;
+   const VkMemoryPropertyFlags want = p->memoryTypes[requested].propertyFlags;
+   uint32_t best = UINT32_MAX;
+   int best_score = -1;
 
-   const VkMemoryDedicatedAllocateInfo *memory_dedicated_info =
-      vk_find_struct_const(pAllocateInfo->pNext, MEMORY_DEDICATED_ALLOCATE_INFO);
-   result = check_dedicated_allocate_info_for(
-      device, memory_dedicated_info, VK_EXTERNAL_MEMORY_HANDLE_TYPE_ANDROID_HARDWARE_BUFFER_BIT_ANDROID);
-   if (result != VK_SUCCESS) {
-      return result;
+   if (allowed_bits & (1u << requested))
+      return requested;
+
+   for (uint32_t i = 0; i < p->memoryTypeCount; i++) {
+      const VkMemoryPropertyFlags f = p->memoryTypes[i].propertyFlags;
+      int score = 0;
+
+      if (!(allowed_bits & (1u << i)))
+         continue;
+
+      if (f & VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT)
+         score += 16;
+      if (!((f ^ want) & VK_MEMORY_PROPERTY_HOST_COHERENT_BIT))
+         score += 4;
+      if (!((f ^ want) & VK_MEMORY_PROPERTY_HOST_CACHED_BIT))
+         score += 4;
+      if (!((f ^ want) & VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT))
+         score += 2;
+
+      if (score > best_score) {
+         best_score = score;
+         best = i;
+      }
    }
 
-   export_memory_info = (VkExportMemoryAllocateInfo) {
-      .sType = VK_STRUCTURE_TYPE_EXPORT_MEMORY_ALLOCATE_INFO,
-      .pNext = pAllocateInfo->pNext,
-      .handleTypes =
-         VK_EXTERNAL_MEMORY_HANDLE_TYPE_ANDROID_HARDWARE_BUFFER_BIT_ANDROID,
-   };
-   allocate_info = *pAllocateInfo;
-   allocate_info.pNext = &export_memory_info;
-  
-   if (memory_dedicated_info && memory_dedicated_info->image != VK_NULL_HANDLE) {
-      WRAPPER_LOG(info, "VkMemoryDedicatedInfo struct with a non NULL image detected, patching allocationSize");
-      allocate_info.allocationSize = 0;
-   }
-   
-   result = device->dispatch_table.AllocateMemory(device->dispatch_handle,
-                                                  &allocate_info,
-                                                  pAllocator,
-                                                  pMemory);
-   if (result != VK_SUCCESS) {
-      WRAPPER_LOG(error, "Failed to allocate ahb memory, res %d", result);
-      /* undefined after a failed call; the caller frees whatever it holds */
-      *pMemory = VK_NULL_HANDLE;
-      return result;
-   }
-   
-   /* Fetch into a local: after a failed call the output is undefined, and the
-    * caller's cleanup AHardwareBuffer_release()s *pAHardwareBuffer whenever it
-    * is not NULL. */
-   AHardwareBuffer *ahb = NULL;
-
-   result = device->dispatch_table.GetMemoryAndroidHardwareBufferANDROID(
-      device->dispatch_handle,
-      &(VkMemoryGetAndroidHardwareBufferInfoANDROID) {
-         .sType =
-            VK_STRUCTURE_TYPE_MEMORY_GET_ANDROID_HARDWARE_BUFFER_INFO_ANDROID,
-         .memory = *pMemory,
-      },
-      &ahb);
-
-   if (result != VK_SUCCESS) {
-      WRAPPER_LOG(error, "Failed to get ahb from memory, res %d", result);
-      return result;
-   }
-   
-   /* The call above gave us a reference: hand it to the caller (whose cleanup
-    * releases it) before validating, so the error return below cannot leak it. */
-   *pAHardwareBuffer = ahb;
-
-   if (AHardwareBuffer_getNativeHandle(ahb) == NULL) {
-      WRAPPER_LOG(error, "Invalid native handle");
-      return VK_ERROR_INVALID_EXTERNAL_HANDLE;
-   }
-
-   return VK_SUCCESS;
+   return best;
 }
+
+struct mem_request {
+   int slot;                                       /* heap */
+   bool maintain;                                  /* flush / invalidate need CPU cache work */
+   bool host_visible;
+   const VkMemoryDedicatedAllocateInfo *dedicated;
+   VkExternalMemoryHandleTypeFlags dedicated_types; /* what the dedicated resource was created for */
+};
+
+/* Is this allocation one the wrapper backs with a dma-buf? */
+static bool
+mem_wanted(struct wrapper_device *device, const VkMemoryAllocateInfo *info,
+           struct mem_request *rq)
+{
+   const struct wrapper_physical_device *pdev = device->physical;
+
+   memset(rq, 0, sizeof(*rq));
+   rq->slot = -1;
+
+   if (info->memoryTypeIndex >= pdev->memory_properties.memoryTypeCount)
+      return false;
+
+   rq->host_visible =
+      (pdev->memory_properties.memoryTypes[info->memoryTypeIndex].propertyFlags &
+       VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT) != 0;
+
+   if (!device->memory_wrap || !rq->host_visible || info->allocationSize == 0)
+      return false;
+
+   if (!mem_classify(pdev, info->memoryTypeIndex, &rq->slot, &rq->maintain))
+      return false;
+
+   /* Memory that is imported or exported is somebody else's business (the
+    * swapchain's AHardwareBuffer images, shared resources, host pointers). */
+   for (const VkBaseInStructure *s = info->pNext; s; s = s->pNext) {
+      switch ((int)s->sType) {
+      case VK_STRUCTURE_TYPE_IMPORT_MEMORY_FD_INFO_KHR:
+      case VK_STRUCTURE_TYPE_IMPORT_MEMORY_HOST_POINTER_INFO_EXT:
+      case VK_STRUCTURE_TYPE_EXPORT_MEMORY_ALLOCATE_INFO:
+      case VK_STRUCTURE_TYPE_IMPORT_ANDROID_HARDWARE_BUFFER_INFO_ANDROID:
+         return false;
+      case VK_STRUCTURE_TYPE_MEMORY_DEDICATED_ALLOCATE_INFO:
+         rq->dedicated = (const VkMemoryDedicatedAllocateInfo *)s;
+         break;
+      default:
+         break;
+      }
+   }
+
+   if (rq->dedicated) {
+      const VkMemoryDedicatedAllocateInfo *ded = rq->dedicated;
+
+      if (ded->image != VK_NULL_HANDLE) {
+         struct wrapper_image *img = get_wrapper_image_from_handle(device, ded->image);
+
+         if (img) {
+            rq->dedicated_types |= img->handle_types;
+
+            /* debugging switch (read once per device): leave swapchain
+             * images to the driver */
+            if (device->memory_bypass_wsi && img->is_wsi_image) {
+               WRAPPER_LOG(info, "Leaving swapchain image memory to the driver");
+               return false;
+            }
+         }
+      }
+
+      if (ded->buffer != VK_NULL_HANDLE) {
+         struct wrapper_buffer *buf = get_wrapper_buffer_from_handle(device, ded->buffer);
+
+         if (buf)
+            rq->dedicated_types |= buf->handle_types;
+      }
+
+      /* created for another kind of external memory (an AHardwareBuffer image) */
+      if (rq->dedicated_types && !(rq->dedicated_types & VK_EXTERNAL_MEMORY_HANDLE_TYPE_DMA_BUF_BIT_EXT))
+         return false;
+   }
+
+   return true;
+}
+
+
+/* ------------------------------------------------------------ allocation */
 
 static void
-wrapper_device_memory_reset(struct wrapper_device_memory *mem) {
-   struct wrapper_device *device = mem->device;
-   if (mem->ahardware_buffer) {
-      AHardwareBuffer_release(mem->ahardware_buffer);
-      mem->ahardware_buffer = NULL;
-   }
-   if (mem->fd != -1) {
-      close(mem->fd);
-      mem->fd = -1;
-   }
-   if (mem->map_address && mem->map_size) {
-      munmap(mem->map_address, mem->map_size);
-      mem->map_address = NULL;
-   }
-   if (mem->dispatch_handle != VK_NULL_HANDLE) {
-      device->dispatch_table.FreeMemory(device->dispatch_handle,
-         mem->dispatch_handle, mem->alloc);
-      mem->dispatch_handle = VK_NULL_HANDLE;
-   }
-}
-
-VkResult
-wrapper_device_memory_create(struct wrapper_device *device,
-                             const VkAllocationCallbacks *alloc,
-                             struct wrapper_device_memory **out_mem)
+mem_note_alloc_failure(const char *what, int err)
 {
-   *out_mem = vk_zalloc2(&device->vk.alloc, alloc,
-                         sizeof(struct wrapper_device_memory),
-                         8, VK_SYSTEM_ALLOCATION_SCOPE_OBJECT);
-   if (*out_mem == NULL)
-      return VK_ERROR_OUT_OF_HOST_MEMORY;
+   static bool once;
 
-   (*out_mem)->fd = -1;
-   (*out_mem)->device = device;
-   /* Keep the allocator exactly as the application gave it, NULL included: it
-    * is handed back to the driver's vkFreeMemory(), which must receive NULL
-    * when the memory was allocated without callbacks (vk_free2() copes with a
-    * NULL here).  Substituting &device->vk.alloc violated
-    * VUID-vkFreeMemory-pAllocator-00633/00634 on every failed or torn-down
-    * emulated allocation. */
-   (*out_mem)->alloc = alloc;
-   list_add(&(*out_mem)->link, &device->device_memory_list);
-   return VK_SUCCESS;
+   if (__atomic_exchange_n(&once, true, __ATOMIC_RELAXED))
+      return;
+   WRAPPER_LOG(error, "dma-buf memory: %s failed (%d); host-visible memory goes to the driver "
+                      "from now on whenever this happens", what, err);
 }
 
-void
-wrapper_device_memory_destroy(struct wrapper_device_memory *mem) {
-   wrapper_device_memory_reset(mem);
-   list_del(&mem->link);
-   vk_free2(&mem->device->vk.alloc, mem->alloc, mem);
-}
-
-/* Release every wrapper-side allocation record before the VkDevice is
- * destroyed. The caller must hold device->resource_mutex. */
-void
-wrapper_device_memory_destroy_all(struct wrapper_device *device) {
-   list_for_each_entry_safe(struct wrapper_device_memory, mem,
-                            &device->device_memory_list, link) {
-      wrapper_device_memory_destroy(mem);
-   }
-}
-
-/* The caller must hold device->resource_mutex. */
-static struct wrapper_device_memory *
-wrapper_device_memory_from_handle_locked(struct wrapper_device *device,
-                                         VkDeviceMemory handle) {
-   list_for_each_entry(struct wrapper_device_memory, data,
-                       &device->device_memory_list, link) {
-      if (data->dispatch_handle == handle)
-         return data;
-   }
-
-   return NULL;
-}
-
-static struct wrapper_device_memory *
-wrapper_device_memory_from_handle(struct wrapper_device *device,
-                                  VkDeviceMemory handle) {
+/* Allocates a dma-buf, imports it into the driver and records both. Returns
+ * VK_SUCCESS with *pMemory set, or an error. *fallback tells the caller whether
+ * the driver can still be asked for the allocation itself (nothing of the
+ * dma-buf route is left behind in either case). */
+static VkResult
+mem_allocate_dmabuf(struct wrapper_device *device, const VkMemoryAllocateInfo *pAllocateInfo,
+                    const VkAllocationCallbacks *pAllocator, const struct mem_request *rq,
+                    VkDeviceMemory *pMemory, bool *fallback)
+{
+   struct wrapper_physical_device *pdev = device->physical;
+   VkMemoryFdPropertiesKHR fd_props = { .sType = VK_STRUCTURE_TYPE_MEMORY_FD_PROPERTIES_KHR };
+   VkMemoryAllocateInfo allocate_info = *pAllocateInfo;
+   VkBaseOutStructure *relink_prev = NULL, *relink_node = NULL;
+   VkImportMemoryFdInfoKHR import_info;
    struct wrapper_device_memory *mem;
+   VkDeviceMemory handle = VK_NULL_HANDLE;
+   const uint64_t t0 = mem_now_us();
+   const size_t len = mem_align_up((size_t)pAllocateInfo->allocationSize, mem_page_size());
+   VkResult result;
+   uint32_t type;
+   int fd, import_fd;
 
-   simple_mtx_lock(&device->resource_mutex);
-   mem = wrapper_device_memory_from_handle_locked(device, handle);
-   simple_mtx_unlock(&device->resource_mutex);
+   *fallback = true;
 
-   return mem;
+   fd = mem_heap_alloc(pdev, rq->slot, len);
+   if (fd < 0) {
+      mem_note_alloc_failure("dma-buf heap allocation", errno);
+      return VK_ERROR_OUT_OF_DEVICE_MEMORY;
+   }
+
+   result = device->dispatch_table.GetMemoryFdPropertiesKHR(
+      device->dispatch_handle, VK_EXTERNAL_MEMORY_HANDLE_TYPE_DMA_BUF_BIT_EXT, fd, &fd_props);
+   if (result != VK_SUCCESS || !fd_props.memoryTypeBits) {
+      mem_note_alloc_failure("vkGetMemoryFdPropertiesKHR", (int)result);
+      close(fd);
+      return result != VK_SUCCESS ? result : VK_ERROR_INVALID_EXTERNAL_HANDLE;
+   }
+
+   type = mem_pick_import_type(pdev, fd_props.memoryTypeBits, pAllocateInfo->memoryTypeIndex);
+   if (type == UINT32_MAX) {
+      mem_note_alloc_failure("no memory type accepts the dma-buf", (int)fd_props.memoryTypeBits);
+      close(fd);
+      return VK_ERROR_INVALID_EXTERNAL_HANDLE;
+   }
+
+   mem = vk_zalloc2(&device->vk.alloc, pAllocator, sizeof(*mem), 8,
+                    VK_SYSTEM_ALLOCATION_SCOPE_OBJECT);
+   if (!mem) {
+      close(fd);
+      *fallback = false;
+      return VK_ERROR_OUT_OF_HOST_MEMORY;
+   }
+
+   /* the driver takes ownership of this descriptor when the import succeeds */
+   import_fd = os_dupfd_cloexec(fd);
+   if (import_fd < 0) {
+      mem_note_alloc_failure("dup of the dma-buf descriptor", errno);
+      vk_free2(&device->vk.alloc, pAllocator, mem);
+      close(fd);
+      *fallback = false;
+      return VK_ERROR_OUT_OF_HOST_MEMORY;
+   }
+
+   /* A dedicated-allocation hint for a resource that was not created for
+    * external memory, next to an import structure, crashes some mobile drivers
+    * (and is invalid usage): the hint goes for this call. */
+   if (rq->dedicated && rq->dedicated_types == 0)
+      unlink_memory_alloc_info_pnext(&allocate_info,
+                                     VK_STRUCTURE_TYPE_MEMORY_DEDICATED_ALLOCATE_INFO,
+                                     &relink_prev, &relink_node);
+
+   import_info = (VkImportMemoryFdInfoKHR) {
+      .sType = VK_STRUCTURE_TYPE_IMPORT_MEMORY_FD_INFO_KHR,
+      .pNext = allocate_info.pNext,
+      .handleType = VK_EXTERNAL_MEMORY_HANDLE_TYPE_DMA_BUF_BIT_EXT,
+      .fd = import_fd,
+   };
+   allocate_info.pNext = &import_info;
+   allocate_info.allocationSize = len;      /* the dma-buf is whole pages */
+   allocate_info.memoryTypeIndex = type;
+
+   result = device->dispatch_table.AllocateMemory(device->dispatch_handle, &allocate_info,
+                                                  pAllocator, &handle);
+
+   /* the chain belongs to the application: back as it was */
+   if (relink_prev)
+      relink_prev->pNext = relink_node;
+
+   if (result != VK_SUCCESS) {
+      /* the descriptor stayed with us */
+      close(import_fd);
+      close(fd);
+      vk_free2(&device->vk.alloc, pAllocator, mem);
+      /* running out of memory is the answer; anything else the driver may still do plainly */
+      *fallback = result != VK_ERROR_OUT_OF_DEVICE_MEMORY && result != VK_ERROR_OUT_OF_HOST_MEMORY;
+      if (*fallback)
+         mem_note_alloc_failure("import into the driver", (int)result);
+      return result;
+   }
+
+   mem->device = device;
+   mem->fd = fd;
+   mem->dispatch_handle = handle;
+   mem->alloc = pAllocator;
+   mem->alloc_size = (size_t)pAllocateInfo->allocationSize;
+   mem->cached = rq->slot == WRAPPER_DMA_HEAP_CACHED;
+   mem->maintain = rq->maintain;
+   mem->type_index = pAllocateInfo->memoryTypeIndex;
+   simple_mtx_init(&mem->lock, mtx_plain);
+
+   simple_mtx_lock(&device->memory_mutex);
+   _mesa_hash_table_u64_insert(device->memory_table, (uint64_t)handle, mem);
+   list_add(&mem->link, &device->device_memory_list);
+   __atomic_store_n(&device->memory_count, device->memory_count + 1, __ATOMIC_RELEASE);
+   device->memory_stats.live_bytes += mem->alloc_size;
+   if (device->memory_stats.live_bytes > device->memory_stats.peak_bytes)
+      device->memory_stats.peak_bytes = device->memory_stats.live_bytes;
+   simple_mtx_unlock(&device->memory_mutex);
+
+   {
+      const uint64_t dt = mem_now_us() - t0;
+
+      MEM_STAT_ADD(device, allocs, 1);
+      MEM_STAT_ADD(device, alloc_bytes, mem->alloc_size);
+      MEM_STAT_ADD(device, alloc_us, dt);
+      MEM_STAT_MAX(device, slowest_us, dt);
+      if (dt > WRAPPER_CONFIG_MEMORY_SLOW_ALLOC_US) {
+         MEM_STAT_ADD(device, slow_allocs, 1);
+         if (WRAPPER_CONFIG_MEMORY_DIAG_LOG)
+            WRAPPER_LOG(info, "memory: %zu KiB allocation took %llu us (%s heap, type %u -> %u)",
+                        (size_t)(pAllocateInfo->allocationSize >> 10), (unsigned long long)dt,
+                        mem->cached ? "cached" : "uncached", pAllocateInfo->memoryTypeIndex, type);
+      }
+   }
+
+   *pMemory = handle;
+   *fallback = false;
+   return VK_SUCCESS;
 }
 
 VKAPI_ATTR VkResult VKAPI_CALL
 wrapper_AllocateMemory(VkDevice _device,
-                       const VkMemoryAllocateInfo* pAllocateInfo,
-                       const VkAllocationCallbacks* pAllocator,
-                       VkDeviceMemory* pMemory) {
+                       const VkMemoryAllocateInfo *pAllocateInfo,
+                       const VkAllocationCallbacks *pAllocator,
+                       VkDeviceMemory *pMemory)
+{
    VK_FROM_HANDLE(wrapper_device, device, _device);
-   struct wrapper_device_memory *mem;
+   struct mem_request rq;
+   bool fallback = false;
    VkResult result;
 
-   VkMemoryPropertyFlags property_flags =
-      device->physical->memory_properties.memoryTypes[
-         pAllocateInfo->memoryTypeIndex].propertyFlags;
-   
-   if (!(property_flags & VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT))
-      goto fallback;
-    
-   if (!device->vk.enabled_features.memoryMapPlaced ||
-       !device->vk.enabled_extensions.EXT_map_memory_placed)
-      goto fallback;
-      
-   if (vk_find_struct_const(pAllocateInfo, IMPORT_ANDROID_HARDWARE_BUFFER_INFO_ANDROID))
-      goto fallback;
-
-   if (vk_find_struct_const(pAllocateInfo, IMPORT_MEMORY_FD_INFO_KHR))
-      goto fallback;
-
-   if (vk_find_struct_const(pAllocateInfo, EXPORT_MEMORY_ALLOCATE_INFO))
-      goto fallback;
-
-   const VkMemoryDedicatedAllocateInfo *dedicated_allocate_info =
-         vk_find_struct_const((void*) pAllocateInfo->pNext, MEMORY_DEDICATED_ALLOCATE_INFO);
-   
-   /* Read from the environment on first use.  Several threads can get here at
-    * once, so the cached value is accessed atomically (all of them compute the
-    * same value). */
-   static int bypass_swapchains = -1;
-   int bypass = __atomic_load_n(&bypass_swapchains, __ATOMIC_RELAXED);
-   if (bypass == -1) {
-      bypass = getenv("WRAPPER_BYPASS_SWAPCHAIN_PLACED") ?
-               atoi(getenv("WRAPPER_BYPASS_SWAPCHAIN_PLACED")) : 0; // TODO: turn on by default if safe
-      __atomic_store_n(&bypass_swapchains, bypass, __ATOMIC_RELAXED);
+   if (!mem_wanted(device, pAllocateInfo, &rq)) {
+      if (rq.host_visible)
+         MEM_STAT_ADD(device, passthrough, 1);
+      return device->dispatch_table.AllocateMemory(device->dispatch_handle, pAllocateInfo,
+                                                   pAllocator, pMemory);
    }
 
-   if (bypass && dedicated_allocate_info && dedicated_allocate_info->image != VK_NULL_HANDLE) {
-      struct wrapper_image *img = get_wrapper_image_from_handle(device, dedicated_allocate_info->image);
-      if (img && img->is_wsi_image) {
-         WRAPPER_LOG(info, "Bypassing EXT_map_memory_placed emulation for swapchain image");
-         goto fallback;
-      }
-   }
-   
-   WRAPPER_LOG(info, "Emulating vkAllocateMemory");
+   result = mem_allocate_dmabuf(device, pAllocateInfo, pAllocator, &rq, pMemory, &fallback);
+   if (result == VK_SUCCESS || !fallback)
+      return result;
 
-   simple_mtx_lock(&device->resource_mutex);
-
-   result = wrapper_device_memory_create(device, pAllocator, &mem);
-   if (result != VK_SUCCESS) {
-      vk_error(device, result);
-      goto out;
-   }
-   mem->alloc_size = pAllocateInfo->allocationSize;
-
-   VkExternalMemoryHandleTypeFlags valid_handle_types = 0;
-   if (dedicated_allocate_info) {
-      // Note that buffer/image are mutually exclusive
-      if (dedicated_allocate_info->image != VK_NULL_HANDLE) {
-         struct wrapper_image *img = get_wrapper_image_from_handle_locked(device, dedicated_allocate_info->image);
-         if (img) {
-            valid_handle_types |= img->handle_types;
-         }
-      }
-      if (dedicated_allocate_info->buffer != VK_NULL_HANDLE) {
-         struct wrapper_buffer *buf = get_wrapper_buffer_from_handle_locked(device, dedicated_allocate_info->buffer);
-         if (buf) {
-            valid_handle_types |= buf->handle_types;
-         }
-      }
-   }
-
-   VkMemoryAllocateInfo memory_allocate_info = *pAllocateInfo;
-   VkBaseOutStructure *relink_prev = NULL;
-   VkBaseOutStructure *relink_node = NULL;
-   if (dedicated_allocate_info && valid_handle_types == 0) {
-      // Driver "bug" on some mobile drivers - providing an empty dedicate memory hint in conjunction with the
-      // VkImportMemoryFdInfoKHR / VkExportMemoryAllocateInfo could crash the driver
-      unlink_memory_alloc_info_pnext(&memory_allocate_info,
-                                     VK_STRUCTURE_TYPE_MEMORY_DEDICATED_ALLOCATE_INFO,
-                                     &relink_prev, &relink_node);
-   }
-   
-   if (strstr(device->physical->resource_type, "ahb")) {
-      WRAPPER_LOG(info, "Using AHardwareBuffer memory backend");
-      result = wrapper_allocate_memory_ahardware_buffer(device,
-         &memory_allocate_info, pAllocator, &mem->dispatch_handle, &mem->ahardware_buffer);
-   }
-   else if (strstr(device->physical->resource_type, "dmabuf")) {
-      WRAPPER_LOG(info, "Using DMABUF memory backend");
-      result = wrapper_allocate_memory_dmaheap(device,
-         &memory_allocate_info, pAllocator, &mem->dispatch_handle, &mem->fd);
-   }
-   else if (strstr(device->physical->resource_type, "opaque")) {
-      WRAPPER_LOG(info, "Using opaque fd memory backend");
-      result = wrapper_allocate_memory_opaque_fd(device,
-         &memory_allocate_info, pAllocator, &mem->dispatch_handle, &mem->fd);
-   }
-   else {
-      WRAPPER_LOG(info, "Using auto memory backend");
-      result = VK_ERROR_INVALID_EXTERNAL_HANDLE;
-#define VALID_HANDLE(type) (valid_handle_types == 0 || (type & valid_handle_types) != 0)
-      if (VALID_HANDLE(VK_EXTERNAL_MEMORY_HANDLE_TYPE_DMA_BUF_BIT_EXT)) {
-         result = wrapper_allocate_memory_dmaheap(device,
-            &memory_allocate_info, pAllocator, &mem->dispatch_handle, &mem->fd);
-      }
-
-      if (result != VK_SUCCESS && VALID_HANDLE(VK_EXTERNAL_MEMORY_HANDLE_TYPE_ANDROID_HARDWARE_BUFFER_BIT_ANDROID)) {
-         wrapper_device_memory_reset(mem);
-         result = wrapper_allocate_memory_ahardware_buffer(device,
-            &memory_allocate_info, pAllocator, &mem->dispatch_handle, &mem->ahardware_buffer);
-      }
-
-      if (result != VK_SUCCESS && VALID_HANDLE(VK_EXTERNAL_MEMORY_HANDLE_TYPE_OPAQUE_FD_BIT)) {
-         wrapper_device_memory_reset(mem);
-         result = wrapper_allocate_memory_opaque_fd(device,
-            &memory_allocate_info, pAllocator, &mem->dispatch_handle, &mem->fd);
-      }
-#undef VALID_HANDLE
-   }
-
-   /* The pNext chain belongs to the application: give it back as it was before
-    * anything below (including the fallback to the plain driver call) looks at
-    * it again. */
-   if (relink_prev)
-      relink_prev->pNext = relink_node;
-   
-   if (result != VK_SUCCESS) {
-      WRAPPER_LOG(error, "Failed to allocate memory, res %d", result);
-      wrapper_device_memory_destroy(mem);
-
-      if (dedicated_allocate_info && dedicated_allocate_info->image != VK_NULL_HANDLE) {
-         /* resource_mutex is already held here and simple_mtx is not
-          * recursive, so search the image table directly instead of
-          * going through get_wrapper_image_from_handle. */
-         struct wrapper_image *img = get_wrapper_image_from_handle_locked(
-            device, dedicated_allocate_info->image);
-         if (img && img->is_wsi_image) {
-            // Fixes failure to blit on ion-heap (< GKI 5.10) Mali devices at the cost of
-            // not being able to mmap these.
-            WRAPPER_LOG(error, "EXT_map_memory_placed emulation failed for swapchain image, bypassing emulation");
-            simple_mtx_unlock(&device->resource_mutex);
-            goto fallback;
-         }
-      }
-
-      vk_error(device, result);
-   } else {
-      *pMemory = mem->dispatch_handle;
-   }
-
-out:
-   simple_mtx_unlock(&device->resource_mutex);
-   return result;
-
-fallback:
-   return device->dispatch_table.AllocateMemory(device->dispatch_handle,
-      pAllocateInfo, pAllocator, pMemory);
+   MEM_STAT_ADD(device, fallbacks, 1);
+   return device->dispatch_table.AllocateMemory(device->dispatch_handle, pAllocateInfo,
+                                                pAllocator, pMemory);
 }
 
 VKAPI_ATTR void VKAPI_CALL
 wrapper_FreeMemory(VkDevice _device, VkDeviceMemory _memory,
-                   const VkAllocationCallbacks* pAllocator)
+                   const VkAllocationCallbacks *pAllocator)
 {
    VK_FROM_HANDLE(wrapper_device, device, _device);
    struct wrapper_device_memory *mem;
@@ -758,179 +914,349 @@ wrapper_FreeMemory(VkDevice _device, VkDeviceMemory _memory,
    if (_memory == VK_NULL_HANDLE)
       return;
 
-   /* Find the record and tear it down in one critical section: the list is
-    * edited by vkAllocateMemory on other threads, and unlinking an entry after
-    * the mutex had been dropped could corrupt it. */
-   simple_mtx_lock(&device->resource_mutex);
-   mem = wrapper_device_memory_from_handle_locked(device, _memory);
-   if (mem) {
-      mem->alloc = pAllocator;
-      wrapper_device_memory_destroy(mem);
-      simple_mtx_unlock(&device->resource_mutex);
+   mem = mem_take(device, _memory);
+   if (!mem) {
+      device->dispatch_table.FreeMemory(device->dispatch_handle, _memory, pAllocator);
       return;
    }
-   simple_mtx_unlock(&device->resource_mutex);
 
-   device->dispatch_table.FreeMemory(device->dispatch_handle,
-                                     _memory,
-                                     pAllocator);
+   MEM_STAT_ADD(device, frees, 1);
+   mem_release(device, mem, pAllocator, true);
+}
+
+/* -------------------------------------------------------- map / unmap */
+
+/* `placed` is the address the application chose (VK_EXT_map_memory_placed), or
+ * NULL. */
+static VkResult
+mem_map(struct wrapper_device *device, struct wrapper_device_memory *mem,
+        VkDeviceSize offset, VkDeviceSize size, void *placed, void **ppData)
+{
+   const size_t page = mem_page_size();
+   VkResult result = VK_SUCCESS;
+
+   if (offset >= mem->alloc_size)
+      return VK_ERROR_MEMORY_MAP_FAILED;
+   if (size == VK_WHOLE_SIZE)
+      size = mem->alloc_size - offset;
+   else if (size == 0 || size > mem->alloc_size - offset)
+      return VK_ERROR_MEMORY_MAP_FAILED;
+
+   simple_mtx_lock(&mem->lock);
+
+   if (mem->app_mapped) {
+      /* Mapping memory that is mapped is invalid usage. Be forgiving where the
+       * answer is unambiguous: same placed address, or an ordinary map again. */
+      if ((placed && (placed != mem->map_address || !mem->map_placed)) ||
+          (!placed && mem->map_placed) || offset < mem->map_offset) {
+         WRAPPER_LOG(error, "vkMapMemory on memory that is already mapped differently");
+         result = VK_ERROR_MEMORY_MAP_FAILED;
+         goto out;
+      }
+      *ppData = (char *)mem->map_address + (offset - mem->map_offset);
+      goto out;
+   }
+
+   if (placed) {
+      void *p;
+      const size_t len = mem_align_up((size_t)size, page);
+
+      if (((uintptr_t)placed | (uintptr_t)offset) & (page - 1)) {
+         WRAPPER_LOG(error, "Placed map address %p / offset %llu not page aligned",
+                     placed, (unsigned long long)offset);
+         result = VK_ERROR_MEMORY_MAP_FAILED;
+         goto out;
+      }
+
+      /* a mapping kept from an earlier ordinary vkMapMemory is not the one asked for */
+      mem_drop_mapping_locked(mem);
+
+      p = mmap(placed, len, PROT_READ | PROT_WRITE, MAP_SHARED | MAP_FIXED, mem->fd,
+               (off_t)offset);
+      if (p == MAP_FAILED) {
+         WRAPPER_LOG(error, "Placed mmap of %zu bytes at %p failed: errno %d", len, placed, errno);
+         result = VK_ERROR_MEMORY_MAP_FAILED;
+         goto out;
+      }
+      mem->map_address = p;
+      mem->map_size = len;
+      mem->map_offset = (size_t)offset;
+      mem->map_placed = true;
+      *ppData = p;
+   } else {
+      if (!mem->map_address) {
+         const size_t len = mem_align_up(mem->alloc_size, page);
+         void *p = mmap(NULL, len, PROT_READ | PROT_WRITE, MAP_SHARED, mem->fd, 0);
+
+         if (p == MAP_FAILED) {
+            WRAPPER_LOG(error, "mmap of %zu bytes failed: errno %d", len, errno);
+            result = VK_ERROR_MEMORY_MAP_FAILED;
+            goto out;
+         }
+         mem->map_address = p;
+         mem->map_size = len;
+         mem->map_offset = 0;
+         mem->map_placed = false;
+      } else {
+         MEM_STAT_ADD(device, map_reuse, 1);
+      }
+      *ppData = (char *)mem->map_address + offset;
+   }
+
+   mem->app_mapped = true;
+   MEM_STAT_ADD(device, maps, 1);
+
+out:
+   simple_mtx_unlock(&mem->lock);
+   return result;
+}
+
+static VkResult
+mem_unmap(struct wrapper_device *device, struct wrapper_device_memory *mem,
+          VkMemoryUnmapFlagsKHR flags)
+{
+   VkResult result = VK_SUCCESS;
+
+   simple_mtx_lock(&mem->lock);
+
+   if (!mem->app_mapped)
+      goto out;   /* not mapped: nothing to undo */
+
+   if (mem->map_placed) {
+      if (flags & VK_MEMORY_UNMAP_RESERVE_BIT_EXT) {
+         /* the range stays reserved, as anonymous memory nobody can touch */
+         void *r = mmap(mem->map_address, mem->map_size, PROT_NONE,
+                        MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED, -1, 0);
+
+         if (r == MAP_FAILED) {
+            WRAPPER_LOG(error, "Failed to replace the mapping with a reservation, errno %d", errno);
+            result = VK_ERROR_MEMORY_MAP_FAILED;
+            goto out;   /* still mapped */
+         }
+         /* the range is the application's reservation now, not our mapping */
+         mem->map_address = NULL;
+         mem->map_size = 0;
+         mem->map_offset = 0;
+         mem->map_placed = false;
+      } else {
+         mem_drop_mapping_locked(mem);
+      }
+   } else if (!WRAPPER_CONFIG_DMABUF_KEEP_MAPPED) {
+      mem_drop_mapping_locked(mem);
+   }
+
+   mem->app_mapped = false;
+   MEM_STAT_ADD(device, unmaps, 1);
+
+out:
+   simple_mtx_unlock(&mem->lock);
+   return result;
 }
 
 VKAPI_ATTR VkResult VKAPI_CALL
-wrapper_MapMemory2KHR(VkDevice _device,
-                      const VkMemoryMapInfoKHR* pMemoryMapInfo,
-                      void** ppData)
+wrapper_MapMemory(VkDevice _device, VkDeviceMemory memory, VkDeviceSize offset,
+                  VkDeviceSize size, VkMemoryMapFlags flags, void **ppData)
 {
    VK_FROM_HANDLE(wrapper_device, device, _device);
-   VkResult result;
+   struct wrapper_device_memory *mem = mem_lookup(device, memory);
+
+   if (!mem)
+      return device->dispatch_table.MapMemory(device->dispatch_handle, memory, offset, size,
+                                              flags, ppData);
+
+   return mem_map(device, mem, offset, size, NULL, ppData);
+}
+
+VKAPI_ATTR VkResult VKAPI_CALL
+wrapper_MapMemory2KHR(VkDevice _device, const VkMemoryMapInfoKHR *pMemoryMapInfo, void **ppData)
+{
+   VK_FROM_HANDLE(wrapper_device, device, _device);
    const VkMemoryMapPlacedInfoEXT *placed_info = NULL;
    struct wrapper_device_memory *mem;
-   int fd;
 
    if (pMemoryMapInfo->flags & VK_MEMORY_MAP_PLACED_BIT_EXT)
-      placed_info = vk_find_struct_const(pMemoryMapInfo->pNext,
-         MEMORY_MAP_PLACED_INFO_EXT);
-   
-   mem = wrapper_device_memory_from_handle(device, pMemoryMapInfo->memory);
-   if (!placed_info || !mem) {
-      return device->dispatch_table.MapMemory(device->dispatch_handle,
-         pMemoryMapInfo->memory, pMemoryMapInfo->offset, pMemoryMapInfo->size,
-            0, ppData);
-   }
+      placed_info = vk_find_struct_const(pMemoryMapInfo->pNext, MEMORY_MAP_PLACED_INFO_EXT);
 
-   WRAPPER_LOG(info, "Emulating vkMapMemory2KHR");
+   mem = mem_lookup(device, pMemoryMapInfo->memory);
+   if (!mem) {
+      /* Memory the driver owns. A driver that has VK_KHR_map_memory2 (and, with
+       * it, placed maps) maps it itself: flags and placed address included. */
+      if (!device->physical->emulate_map_placed && device->dispatch_table.MapMemory2KHR)
+         return device->dispatch_table.MapMemory2KHR(device->dispatch_handle, pMemoryMapInfo,
+                                                     ppData);
 
-   simple_mtx_lock(&device->resource_mutex);
-
-   if (mem->map_address) {
-      if (placed_info->pPlacedAddress != mem->map_address) {
-         WRAPPER_LOG(error, "Placed address/mapped address mismatch");
-         result = VK_ERROR_MEMORY_MAP_FAILED;
-         goto fail;
-      } else {
-         goto out;
+      if (placed_info) {
+         /* Only memory the wrapper owns can be mapped at an address of the
+          * application's choosing. */
+         WRAPPER_LOG(error, "Placed map of memory that is not wrapper-backed");
+         return VK_ERROR_MEMORY_MAP_FAILED;
       }
-   }
-   assert(mem->fd >= 0 || mem->ahardware_buffer != NULL);
-
-   if (mem->ahardware_buffer) {
-      const native_handle_t *handle;
-      int idx;
-
-      handle = AHardwareBuffer_getNativeHandle(mem->ahardware_buffer);
-      /* The AHB native handle may carry several fds (e.g. metadata pipes
-       * alongside the actual memory fd); pick the first one that is
-       * seekable and large enough to back the allocation. */
-      for (idx = 0; idx < handle->numFds; idx++) {
-         off_t size = lseek(handle->data[idx], 0, SEEK_END);
-         if (size < 0) {
-            WRAPPER_LOG(error, "lseek failed on AHB fd (idx=%d, fd=%d): errno %d, trying next fd",
-                        idx, handle->data[idx], errno);
-            continue;
-         }
-         if ((size_t)size >= mem->alloc_size)
-            break;
-      }
-      if (idx >= handle->numFds) {
-         WRAPPER_LOG(error, "No usable AHB fd with size >= alloc_size %zu", mem->alloc_size);
-         result = VK_ERROR_MEMORY_MAP_FAILED;
-         goto fail;
-      }
-      fd = handle->data[idx];
-   }
-   else {
-      fd = mem->fd;
+      return device->dispatch_table.MapMemory(device->dispatch_handle, pMemoryMapInfo->memory,
+                                              pMemoryMapInfo->offset, pMemoryMapInfo->size,
+                                              0, ppData);
    }
 
-   if (pMemoryMapInfo->size == VK_WHOLE_SIZE) {
-      if (mem->alloc_size > 0) {
-         mem->map_size = mem->alloc_size;
-      } else {
-         off_t res = lseek(fd, 0, SEEK_END);
-         if (res < 0) {
-            WRAPPER_LOG(error, "Failed lseek for file descriptor %d: errno %d", fd, errno);
-            result = VK_ERROR_MEMORY_MAP_FAILED;
-            goto fail;
-         }
-         mem->map_size = res;
-      }
-   }
-   else
-      /* The mapping starts at the beginning of the buffer and the pointer
-       * handed back is map_address + offset, so it has to span offset + size
-       * bytes; mapping only `size` left the tail of the range unmapped. */
-      mem->map_size = pMemoryMapInfo->offset + pMemoryMapInfo->size;
-
-   WRAPPER_LOG(info, "Mapping memory %p, address %p size %zu\n", pMemoryMapInfo->memory, placed_info->pPlacedAddress, mem->map_size);
-
-   mem->map_address = mmap(placed_info->pPlacedAddress,
-      mem->map_size, PROT_READ | PROT_WRITE,
-         MAP_SHARED | MAP_FIXED, fd, 0);
-
-   if (mem->map_address == MAP_FAILED) {
-      WRAPPER_LOG(error, "mmap failed: error %d", errno);
-      mem->map_address = NULL;
-      mem->map_size = 0;
-      result = VK_ERROR_MEMORY_MAP_FAILED;
-      goto fail;
-   }
-
-   out:
-      simple_mtx_unlock(&device->resource_mutex);
-      *ppData = (char *)mem->map_address + pMemoryMapInfo->offset;
-      return VK_SUCCESS;
-   fail:
-      simple_mtx_unlock(&device->resource_mutex);
-      return result;
+   return mem_map(device, mem, pMemoryMapInfo->offset, pMemoryMapInfo->size,
+                  placed_info ? placed_info->pPlacedAddress : NULL, ppData);
 }
 
 VKAPI_ATTR void VKAPI_CALL
-wrapper_UnmapMemory(VkDevice _device, VkDeviceMemory _memory) {
-   vk_common_UnmapMemory(_device, _memory);
+wrapper_UnmapMemory(VkDevice _device, VkDeviceMemory memory)
+{
+   VK_FROM_HANDLE(wrapper_device, device, _device);
+   struct wrapper_device_memory *mem = mem_lookup(device, memory);
+
+   if (!mem) {
+      device->dispatch_table.UnmapMemory(device->dispatch_handle, memory);
+      return;
+   }
+
+   mem_unmap(device, mem, 0);
 }
 
 VKAPI_ATTR VkResult VKAPI_CALL
-wrapper_UnmapMemory2KHR(VkDevice _device,
-                        const VkMemoryUnmapInfoKHR* pMemoryUnmapInfo)
+wrapper_UnmapMemory2KHR(VkDevice _device, const VkMemoryUnmapInfoKHR *pMemoryUnmapInfo)
 {
    VK_FROM_HANDLE(wrapper_device, device, _device);
-   struct wrapper_device_memory *mem;
-   VkResult result = VK_SUCCESS;
+   struct wrapper_device_memory *mem = mem_lookup(device, pMemoryUnmapInfo->memory);
 
-   simple_mtx_lock(&device->resource_mutex);
+   if (!mem) {
+      /* Memory the driver owns (see wrapper_MapMemory2KHR). */
+      if (!device->physical->emulate_map_placed && device->dispatch_table.UnmapMemory2KHR)
+         return device->dispatch_table.UnmapMemory2KHR(device->dispatch_handle, pMemoryUnmapInfo);
 
-   mem = wrapper_device_memory_from_handle_locked(device, pMemoryUnmapInfo->memory);
-   if (!mem || !mem->map_address) {
-      /* Not an emulated placed mapping.  A plain vkMapMemory on an emulated
-       * allocation is passed to the driver (see wrapper_MapMemory2KHR), so its
-       * unmap has to be too; it used to be swallowed here, leaving the
-       * driver-side mapping alive. */
-      simple_mtx_unlock(&device->resource_mutex);
-      device->dispatch_table.UnmapMemory(device->dispatch_handle,
-         pMemoryUnmapInfo->memory);
+      device->dispatch_table.UnmapMemory(device->dispatch_handle, pMemoryUnmapInfo->memory);
       return VK_SUCCESS;
    }
 
-   WRAPPER_LOG(info, "Emulating vkUnmapMemory2KHR");
+   return mem_unmap(device, mem, pMemoryUnmapInfo->flags);
+}
 
-   if (pMemoryUnmapInfo->flags & VK_MEMORY_UNMAP_RESERVE_BIT_EXT) {
-      /* Keep the result out of mem->map_address: on failure that stored
-       * MAP_FAILED there, and the memory's cleanup later munmap()ed it. */
-      void *reserved = mmap(mem->map_address, mem->map_size,
-         PROT_NONE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED, -1, 0);
-      if (reserved == MAP_FAILED) {
-         WRAPPER_LOG(error, "Failed to replace mapping with reserved memory, errno %d", errno);
-         result = vk_error(device, VK_ERROR_MEMORY_MAP_FAILED);
-         goto out;
-      }
-   } else {
-      munmap(mem->map_address, mem->map_size);
+/* ------------------------------------------------ flush / invalidate */
+
+/* CPU cache work for one range of wrapper-backed memory. */
+static void
+mem_maintain(struct wrapper_device *device, struct wrapper_device_memory *mem,
+             const VkMappedMemoryRange *r, bool invalidate)
+{
+   if (!mem->maintain) {
+      /* Write-combined memory has no cached copy to deal with, but its write
+       * buffers have to drain before the GPU is told to look. */
+      __sync_synchronize();
+      return;
    }
 
-   mem->map_size = 0;
-   mem->map_address = NULL;
+   simple_mtx_lock(&mem->lock);
+   if (mem->map_address && r->offset >= mem->map_offset) {
+      const VkDeviceSize map_end = mem->map_offset + mem->map_size;
+      VkDeviceSize end = r->size == VK_WHOLE_SIZE ? mem->alloc_size : r->offset + r->size;
 
-out:
-   simple_mtx_unlock(&device->resource_mutex);
+      if (end > map_end)
+         end = map_end;
+
+      if (end > r->offset) {
+         const char *start = (const char *)mem->map_address + (r->offset - mem->map_offset);
+         const size_t len = (size_t)(end - r->offset);
+
+         if (invalidate) {
+            mem_cache_clean_invalidate(start, len);
+            MEM_STAT_ADD(device, invalidates, 1);
+            MEM_STAT_ADD(device, invalidate_bytes, len);
+         } else {
+            mem_cache_clean(start, len);
+            MEM_STAT_ADD(device, flushes, 1);
+            MEM_STAT_ADD(device, flush_bytes, len);
+         }
+      }
+   }
+   simple_mtx_unlock(&mem->lock);
+}
+
+static VkResult
+mem_forward_ranges(struct wrapper_device *device, uint32_t count,
+                   const VkMappedMemoryRange *ranges, bool invalidate)
+{
+   return invalidate
+      ? device->dispatch_table.InvalidateMappedMemoryRanges(device->dispatch_handle, count, ranges)
+      : device->dispatch_table.FlushMappedMemoryRanges(device->dispatch_handle, count, ranges);
+}
+
+/* Ranges of wrapper-backed memory are handled here and never reach the driver
+ * (it has no CPU mapping of that memory to look at); the others go on as one
+ * call. A call without any wrapper-backed range is forwarded untouched. */
+static VkResult
+mem_sync_ranges(struct wrapper_device *device, uint32_t count,
+                const VkMappedMemoryRange *ranges, bool invalidate)
+{
+   VkMappedMemoryRange small[16];
+   VkMappedMemoryRange *fwd = NULL, *heap_fwd = NULL;
+   uint32_t nfwd = 0;
+   bool any_wrapped = false, per_range = false;
+   VkResult result = VK_SUCCESS;
+
+   if (!device->memory_table || __atomic_load_n(&device->memory_count, __ATOMIC_ACQUIRE) == 0)
+      return mem_forward_ranges(device, count, ranges, invalidate);
+
+   for (uint32_t i = 0; i < count; i++) {
+      struct wrapper_device_memory *mem = mem_lookup(device, ranges[i].memory);
+
+      if (mem) {
+         if (!any_wrapped) {
+            any_wrapped = true;
+            /* everything before this range was the driver's */
+            fwd = count <= ARRAY_SIZE(small) ? small
+                                             : (heap_fwd = malloc(count * sizeof(*fwd)));
+            if (fwd) {
+               memcpy(fwd, ranges, i * sizeof(*fwd));
+               nfwd = i;
+            } else {
+               per_range = true;   /* no room for a list: the driver gets them one by one */
+               if (i) {
+                  VkResult r = mem_forward_ranges(device, i, ranges, invalidate);
+                  if (r != VK_SUCCESS)
+                     result = r;
+               }
+            }
+         }
+         mem_maintain(device, mem, &ranges[i], invalidate);
+      } else if (any_wrapped) {
+         if (per_range) {
+            VkResult r = mem_forward_ranges(device, 1, &ranges[i], invalidate);
+            if (r != VK_SUCCESS)
+               result = r;
+         } else {
+            fwd[nfwd++] = ranges[i];
+         }
+      }
+   }
+
+   if (!any_wrapped)
+      return mem_forward_ranges(device, count, ranges, invalidate);
+
+   if (!per_range && nfwd) {
+      VkResult r = mem_forward_ranges(device, nfwd, fwd, invalidate);
+      if (r != VK_SUCCESS)
+         result = r;
+   }
+
+   free(heap_fwd);
    return result;
+}
+
+VKAPI_ATTR VkResult VKAPI_CALL
+wrapper_FlushMappedMemoryRanges(VkDevice _device, uint32_t memoryRangeCount,
+                                const VkMappedMemoryRange *pMemoryRanges)
+{
+   VK_FROM_HANDLE(wrapper_device, device, _device);
+
+   return mem_sync_ranges(device, memoryRangeCount, pMemoryRanges, false);
+}
+
+VKAPI_ATTR VkResult VKAPI_CALL
+wrapper_InvalidateMappedMemoryRanges(VkDevice _device, uint32_t memoryRangeCount,
+                                     const VkMappedMemoryRange *pMemoryRanges)
+{
+   VK_FROM_HANDLE(wrapper_device, device, _device);
+
+   return mem_sync_ranges(device, memoryRangeCount, pMemoryRanges, true);
 }

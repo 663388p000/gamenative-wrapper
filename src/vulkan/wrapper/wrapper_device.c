@@ -314,6 +314,18 @@ static void process_pnext_chain(VkBaseInStructure *create_info, struct wrapper_p
              WRAPPER_LOG(info, "Unlinking VertexAttributeDivisorFeaturesEXT (base lacks it)");
              unlink_vk_struct(create_info, &current, &prev);
              continue;
+          case VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MULTI_DRAW_FEATURES_EXT:
+             if (pdevice->base_supported_extensions.EXT_multi_draw) {
+                /* The driver has VK_EXT_multi_draw: its own, only the bit it reports. */
+                ((VkPhysicalDeviceMultiDrawFeaturesEXT *)current)->multiDraw &=
+                   pdevice->base_supported_features.multiDraw;
+                break;
+             }
+             /* The wrapper stands in for the extension (wrapper_multidraw.c); the
+              * driver is not told about a feature of an extension it lacks. */
+             WRAPPER_LOG(info, "Unlinking VkPhysicalDeviceMultiDrawFeaturesEXT from pNext chain (emulated)");
+             unlink_vk_struct(create_info, &current, &prev);
+             continue;
           case VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_1_FEATURES:
              if (api_version >= VK_MAKE_VERSION(1, 1, 0))
                 break;
@@ -375,6 +387,42 @@ wrapper_enable_timeline_semaphore(VkDeviceCreateInfo *info,
    own->pNext = (void *)info->pNext;
    own->timelineSemaphore = VK_TRUE;
    info->pNext = own;
+}
+
+/* The cull-distance and wireframe emulations (wrapper_emu.c) are built on a
+ * geometry shader the application never asked for, so the native device needs the
+ * geometry-shader feature -- and the point-size feature that lets that stage pass
+ * gl_PointSize on, when the driver has it -- whatever the application enabled.
+ * Only the native vkCreateDevice sees the extra bits: device->vk.enabled_features
+ * (what the application enabled, and is told it enabled) is not touched.
+ *
+ * Where the bits go depends on how the application described its features:
+ *   - a VkPhysicalDeviceFeatures2 in the chain: set them there (a second source
+ *     of core features would be invalid, VUID-VkDeviceCreateInfo-pNext-00373);
+ *   - pEnabledFeatures (const, the application's): a copy with the bits set;
+ *   - neither: a structure holding just the bits. */
+static void
+wrapper_enable_native_gs(VkDeviceCreateInfo *info, VkPhysicalDeviceFeatures *own,
+                         bool point_size)
+{
+   VkPhysicalDeviceFeatures2 *f2 = __vk_find_struct((void *)info->pNext,
+                                                    VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2);
+
+   if (f2) {
+      f2->features.geometryShader = VK_TRUE;
+      if (point_size)
+         f2->features.shaderTessellationAndGeometryPointSize = VK_TRUE;
+      return;
+   }
+
+   if (info->pEnabledFeatures)
+      *own = *info->pEnabledFeatures;
+   else
+      memset(own, 0, sizeof(*own));
+   own->geometryShader = VK_TRUE;
+   if (point_size)
+      own->shaderTessellationAndGeometryPointSize = VK_TRUE;
+   info->pEnabledFeatures = own;
 }
 
 /* True when the emulation shares this queue with the application, so submits on
@@ -1144,6 +1192,22 @@ wrapper_emit_diag(struct wrapper_physical_device *pdev,
    D("  extendedDynamicState2      : %d\n", pdev->base_supported_features.extendedDynamicState2);
    D("  dualSrcBlend               : %d\n", pdev->base_supported_features.dualSrcBlend);
    D("  multiDrawIndirect          : %d\n", pdev->base_supported_features.multiDrawIndirect);
+   D("  multiDraw (EXT_multi_draw) : %d (extension %d)\n", pdev->base_supported_features.multiDraw,
+     pdev->base_supported_extensions.EXT_multi_draw);
+   D("  geometry / tessellation    : %d / %d\n", pdev->base_supported_features.geometryShader,
+     pdev->base_supported_features.tessellationShader);
+   D("  shaderInt64 / shaderFloat64: %d / %d\n", pdev->base_supported_features.shaderInt64,
+     pdev->base_supported_features.shaderFloat64);
+   D("  vertexPipelineStoresAndAtomics / fragmentStoresAndAtomics / pipelineStatisticsQuery: %d / %d / %d\n",
+     pdev->base_supported_features.vertexPipelineStoresAndAtomics,
+     pdev->base_supported_features.fragmentStoresAndAtomics,
+     pdev->base_supported_features.pipelineStatisticsQuery);
+   D("  fillModeNonSolid / depthClamp / clip / cull distance: %d / %d / %d / %d\n",
+     pdev->base_supported_features.fillModeNonSolid, pdev->base_supported_features.depthClamp,
+     pdev->base_supported_features.shaderClipDistance, pdev->base_supported_features.shaderCullDistance);
+   D("  multiViewport              : %d\n", pdev->base_supported_features.multiViewport);
+   D("  memoryMapPlaced / ext map_memory2 : %d / %d\n", pdev->base_supported_features.memoryMapPlaced,
+     pdev->base_supported_extensions.KHR_map_memory2);
    D("  ext EXT_robustness2              : %d\n", pdev->base_supported_extensions.EXT_robustness2);
    D("  ext EXT_vertex_attribute_divisor : %d\n", pdev->base_supported_extensions.EXT_vertex_attribute_divisor);
    D("  ext KHR_vertex_attribute_divisor : %d\n", pdev->base_supported_extensions.KHR_vertex_attribute_divisor);
@@ -1170,6 +1234,12 @@ wrapper_emit_diag(struct wrapper_physical_device *pdev,
    DIAG_FAKED(extendedDynamicState2);
    DIAG_FAKED(dualSrcBlend);
    DIAG_FAKED(multiDrawIndirect);
+   DIAG_FAKED(multiDraw);
+   DIAG_FAKED(fillModeNonSolid);
+   DIAG_FAKED(shaderClipDistance);
+   DIAG_FAKED(shaderCullDistance);
+   DIAG_FAKED(depthClamp);
+   DIAG_FAKED(memoryMapPlaced);
    DIAG_FAKED(textureCompressionBC);
    DIAG_FAKED(vertexAttributeInstanceRateDivisor);
    DIAG_FAKED(vertexAttributeInstanceRateZeroDivisor);
@@ -1180,8 +1250,6 @@ wrapper_emit_diag(struct wrapper_physical_device *pdev,
      (!getenv(WRAPPER_ENV_DEVICE_FAULT) || atoi(getenv(WRAPPER_ENV_DEVICE_FAULT)))
         ? "ON (GPU fault dumped on device loss)" : "off (WRAPPER_DEVICE_FAULT=0)");
    D("  push_descriptor emulation     : %s\n",
-     (getenv(WRAPPER_ENV_EMULATE_PUSH_DESCRIPTOR) && atoi(getenv(WRAPPER_ENV_EMULATE_PUSH_DESCRIPTOR)))
-        ? "ON (forced)" :
      (pdev->vk.supported_extensions.KHR_push_descriptor && !pdev->base_supported_extensions.KHR_push_descriptor)
         ? "ON (base lacks it)" :
      pdev->base_supported_extensions.KHR_push_descriptor ? "off (native)" : "off");
@@ -1230,6 +1298,7 @@ wrapper_CreateDevice(VkPhysicalDevice physicalDevice,
    bool used_fallback_create = false;
    VkPhysicalDeviceFeatures2 core_features_only;
    VkPhysicalDeviceTimelineSemaphoreFeatures timeline_features;
+   VkPhysicalDeviceFeatures gs_features;
    VkDeviceQueueCreateInfo *query_reset_queues = NULL;
    float *query_reset_priorities = NULL;
 
@@ -1278,6 +1347,34 @@ wrapper_CreateDevice(VkPhysicalDevice physicalDevice,
       return vk_error(physical_device, result);
    }
    device->emu_initialized = true;
+
+   if (!wrapper_memory_init_device(device)) {
+      WRAPPER_LOG(error, "Failed to create the device memory table");
+      wrapper_DestroyDevice(wrapper_device_to_handle(device), pAllocator);
+      return vk_error(physical_device, VK_ERROR_OUT_OF_HOST_MEMORY);
+   }
+
+   /* Host-visible memory is backed by a dma-buf (wrapper_device_memory.c) when the
+    * driver can import dma-bufs, a heap to allocate them from exists, and either
+    * the application needs the wrapper to own the CPU mapping -- that is
+    * VK_EXT_map_memory_placed, which the wrapper only provides when the driver has
+    * no placed maps of its own -- or the config switch asks for every device.
+    * Everything else is the driver's and reaches it untouched. */
+   {
+      const bool can_back =
+         physical_device->dma_heap_fd[WRAPPER_DMA_HEAP_UNCACHED] >= 0 &&
+         physical_device->base_supported_extensions.EXT_external_memory_dma_buf &&
+         physical_device->base_supported_extensions.KHR_external_memory_fd;
+      const bool needs_owner =
+         physical_device->emulate_map_placed &&
+         device->vk.enabled_extensions.EXT_map_memory_placed;
+
+      device->memory_wrap = can_back && (WRAPPER_CONFIG_DMABUF_ALL_HOST_VISIBLE || needs_owner);
+      WRAPPER_LOG(info, "Host-visible memory: %s",
+                  device->memory_wrap ? "dma-buf backed by the wrapper" :
+                  !can_back ? "the driver's own (no dma-buf route)" :
+                  "the driver's own (nothing needs the wrapper to own the mapping)");
+   }
 
    wrapper_filter_enabled_extensions(device,
       &wrapper_enable_extension_count, wrapper_enable_extensions);
@@ -1334,6 +1431,18 @@ if (pdf2 && pdf2->features.f) { \
     * (see wrapper_enable_timeline_semaphore). */
    if (physical_device->base_supported_features.timelineSemaphore)
       wrapper_enable_timeline_semaphore(&wrapper_create_info, &timeline_features);
+
+   /* The cull-distance / wireframe emulations need a native geometry shader (see
+    * wrapper_enable_native_gs); device->emu_gs is only set while one of them is
+    * active on this device and the driver has the feature. */
+   if (device->emu_gs) {
+      WRAPPER_LOG(info, "Enabling the native geometryShader feature%s for the %s%s%s emulation",
+                  device->emu_gs_point_size ? " (and shaderTessellationAndGeometryPointSize)" : "",
+                  device->emu.fill_mode ? "fillModeNonSolid" : "",
+                  (device->emu.fill_mode && device->emu.cull_distance) ? " + " : "",
+                  device->emu.cull_distance ? "shaderCullDistance" : "");
+      wrapper_enable_native_gs(&wrapper_create_info, &gs_features, device->emu_gs_point_size);
+   }
 
    /* Request the deviceFault feature. Only inject our struct if the client
     * didn't already provide one (it manages its own if so). */
@@ -1464,19 +1573,14 @@ if (pdf2 && pdf2->features.f) { \
       WRAPPER_LOG(info, "Emulating imageless framebuffers for this device");
 
    /* Push-descriptor emulation: on when the app enabled VK_KHR_push_descriptor
-    * and either the base driver lacks it or WRAPPER_EMULATE_PUSH_DESCRIPTOR
-    * forces it (so it can be validated on a device that has it natively). */
+    * and the base driver lacks it. A driver that has the extension always gets
+    * its own implementation; nothing switches the emulation on over it. */
    {
-      static int force = -1;
-      if (force == -1)
-         force = getenv(WRAPPER_ENV_EMULATE_PUSH_DESCRIPTOR)
-            ? atoi(getenv(WRAPPER_ENV_EMULATE_PUSH_DESCRIPTOR)) : 0;
       bool app_wants = device->vk.enabled_extensions.KHR_push_descriptor;
       bool base_has = physical_device->base_supported_extensions.KHR_push_descriptor;
-      device->emulate_push_descriptor = app_wants && (force || !base_has);
+      device->emulate_push_descriptor = app_wants && !base_has;
       if (device->emulate_push_descriptor) {
-         WRAPPER_LOG(info, "Emulating VK_KHR_push_descriptor%s",
-                     (base_has && force) ? " (forced; base has it natively)" : "");
+         WRAPPER_LOG(info, "Emulating VK_KHR_push_descriptor (the driver lacks it)");
          device->max_push_descriptors = WRAPPER_MAX_PUSH_DESCRIPTORS;
          simple_mtx_init(&device->push_mutex, mtx_plain);
          device->push_dsl_table = _mesa_hash_table_u64_create(NULL);
@@ -1492,19 +1596,11 @@ if (pdf2 && pdf2->features.f) { \
       return vk_error(physical_device, result);
    }
 
-   if (!physical_device->vk.supported_features.memoryMapPlaced) {
-      device->vk.dispatch_table.AllocateMemory =
-         wrapper_device_trampolines.AllocateMemory;
-      device->vk.dispatch_table.MapMemory2 =
-         wrapper_device_trampolines.MapMemory2;
-      device->vk.dispatch_table.UnmapMemory =
-         wrapper_device_trampolines.UnmapMemory;
-      device->vk.dispatch_table.UnmapMemory2 =
-         wrapper_device_trampolines.UnmapMemory2;
-      device->vk.dispatch_table.FreeMemory =
-         wrapper_device_trampolines.FreeMemory;
-   }
-wrapper_emit_diag(physical_device, pCreateInfo, VK_SUCCESS);
+   /* The memory entry points stay the wrapper's on every device (they used to be
+    * swapped for plain trampolines when placed maps were not offered): memory the
+    * driver owns reaches the driver untouched, a lookup that finds nothing costs
+    * one atomic load, and the placed / dma-buf cases need no special wiring. */
+   wrapper_emit_diag(physical_device, pCreateInfo, VK_SUCCESS);
 
    *pDevice = wrapper_device_to_handle(device);
 

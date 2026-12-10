@@ -66,7 +66,10 @@ VK_DEFINE_HANDLE_CASTS(wrapper_instance, vk.base, VkInstance,
  *   depth_clamp          VK_EXT_depth_clip_enable (clip off == clamp); only
  *                        when the driver has no depthClamp itself
  *   multi_viewport       not emulated; native driver support is required
- *   multi_draw_indirect  not emulated; native driver support is required
+ *   multi_draw_indirect  multi-draw engine (wrapper_multidraw.c): one native
+ *                        draw per entry, in order
+ *   multi_draw_ext       VK_EXT_multi_draw: vkCmdDrawMultiEXT /
+ *                        vkCmdDrawMultiIndexedEXT as a run of native draws
  *   viewport_index_layer VK_EXT_shader_viewport_index_layer advertised on top
  *                        of the Vulkan 1.2 shaderOutputViewportIndex/Layer
  *                        features, SPIR-V capability translated
@@ -78,6 +81,17 @@ wrapper_CmdDrawIndirect(VkCommandBuffer commandBuffer, VkBuffer buffer,
 VKAPI_ATTR void VKAPI_CALL
 wrapper_CmdDrawIndexedIndirect(VkCommandBuffer commandBuffer, VkBuffer buffer,
                                VkDeviceSize offset, uint32_t drawCount, uint32_t stride);
+/* VK_EXT_multi_draw: the driver's own command when it has the extension, a run
+ * of native single draws otherwise (wrapper_multidraw.c). */
+VKAPI_ATTR void VKAPI_CALL
+wrapper_CmdDrawMultiEXT(VkCommandBuffer commandBuffer, uint32_t drawCount,
+                        const VkMultiDrawInfoEXT *pVertexInfo, uint32_t instanceCount,
+                        uint32_t firstInstance, uint32_t stride);
+VKAPI_ATTR void VKAPI_CALL
+wrapper_CmdDrawMultiIndexedEXT(VkCommandBuffer commandBuffer, uint32_t drawCount,
+                               const VkMultiDrawIndexedInfoEXT *pIndexInfo,
+                               uint32_t instanceCount, uint32_t firstInstance,
+                               uint32_t stride, const int32_t *pVertexOffset);
 
 struct wrapper_emu {
    bool clip_distance;
@@ -86,17 +100,31 @@ struct wrapper_emu {
    bool depth_clamp;
    bool multi_viewport;
    bool multi_draw_indirect;
+   bool multi_draw_ext;
    bool viewport_index_layer;
+};
+
+/* The two dma-buf heaps host-visible memory is allocated from. */
+enum {
+   WRAPPER_DMA_HEAP_UNCACHED,   /* write-combined CPU mapping: no cache maintenance  */
+   WRAPPER_DMA_HEAP_CACHED,     /* cached CPU mapping: reads are fast, see Flush/Invalidate */
+   WRAPPER_DMA_HEAP_COUNT,
 };
 
 struct wrapper_physical_device {
    struct vk_physical_device vk;
 
    bool is_vkd3d;
+   bool is_mali;
    bool emulate_imageless_framebuffer;
    bool emulate_vulkan13;
-   int dma_heap_fd;
-   char *resource_type;
+   /* VK_EXT_map_memory_placed is backed by the wrapper (dma-buf memory the
+    * wrapper maps itself) because the driver does not have it. */
+   bool emulate_map_placed;
+   /* dma-buf sources; -1 when a heap is not available. A legacy /dev/ion fd
+    * (kernels without dma-heap) takes the uncached slot. */
+   int dma_heap_fd[WRAPPER_DMA_HEAP_COUNT];
+   bool dma_heap_is_ion;
    VkPhysicalDevice dispatch_handle;
    VkPhysicalDeviceProperties2 properties2;
    VkPhysicalDeviceDriverProperties driver_properties;
@@ -122,6 +150,26 @@ struct wrapper_queue {
 VK_DEFINE_HANDLE_CASTS(wrapper_queue, vk.base, VkQueue,
                        VK_OBJECT_TYPE_QUEUE)
 
+/* Counters of the dma-buf memory path; printed when the device is destroyed
+ * (WRAPPER_CONFIG_MEMORY_DIAG_LOG). Plain 64-bit counters updated with relaxed
+ * atomics, so the hot paths stay lock free. */
+struct wrapper_memory_stats {
+   uint64_t allocs;             /* dma-buf backed vkAllocateMemory calls   */
+   uint64_t frees;
+   uint64_t alloc_bytes;        /* sum over all allocs                      */
+   uint64_t live_bytes;         /* now (written under memory_mutex)         */
+   uint64_t peak_bytes;
+   uint64_t alloc_us;           /* time inside allocate + import            */
+   uint64_t slowest_us;
+   uint64_t slow_allocs;        /* above WRAPPER_CONFIG_MEMORY_SLOW_ALLOC_US */
+   uint64_t passthrough;        /* host-visible, left to the driver         */
+   uint64_t fallbacks;          /* dma-buf route failed, driver did it      */
+   uint64_t maps, unmaps, map_reuse;
+   uint64_t flushes, flush_bytes;
+   uint64_t invalidates, invalidate_bytes;
+   uint64_t lookups;
+};
+
 struct wrapper_device {
    struct vk_device vk;
 
@@ -132,14 +180,25 @@ struct wrapper_device {
    struct list_head buffer_list;
    struct list_head image_list;
    struct list_head fence_list;
+   /* Emulated host-visible allocations (wrapper_device_memory.c). The table is
+    * keyed by the driver's VkDeviceMemory handle and has its own lock, so
+    * allocating, mapping and freeing memory never takes resource_mutex. */
+   simple_mtx_t memory_mutex;
    struct hash_table_u64 *memory_table;
+   uint32_t memory_count;
+   /* The wrapper's memory entry points do real work on this device (they are
+    * routed to the driver untouched otherwise). */
+   bool memory_wrap;
+   /* debugging switch (WRAPPER_BYPASS_SWAPCHAIN_PLACED): swapchain image
+    * memory stays with the driver */
+   bool memory_bypass_wsi;
+   struct wrapper_memory_stats memory_stats;
    struct hash_table_u64 *buffer_table;
    struct hash_table_u64 *image_table;
    struct hash_table_u64 *image_view_table;
    struct hash_table_u64 *imageless_fb_table;
    struct hash_table_u64 *dynamic_pipeline_table;
    struct hash_table_u64 *fence_table;
-   uint32_t ahb_memory_count;
    struct wrapper_physical_device *physical;
    struct vk_device_dispatch_table dispatch_table;
 
@@ -213,21 +272,30 @@ struct wrapper_command_buffer {
 VK_DEFINE_HANDLE_CASTS(wrapper_command_buffer, vk.base, VkCommandBuffer,
                        VK_OBJECT_TYPE_COMMAND_BUFFER)
 
-/* Record of an allocation made by the emulated VK_EXT_map_memory_placed path
+/* Record of a host-visible allocation the wrapper backs with a dma-buf
  * (wrapper_AllocateMemory in wrapper_device_memory.c): the wrapper owns the
- * dma-buf / opaque fd or the AHardwareBuffer reference behind the memory until
- * vkFreeMemory(). Every other allocation is plain driver memory and has no
- * wrapper-side record.  `alloc` is the application's allocator, or NULL. */
+ * file descriptor and the CPU mapping until vkFreeMemory(); the driver only
+ * has an import of the same buffer. Every other allocation is plain driver
+ * memory and has no wrapper-side record.  `alloc` is the application's
+ * allocator, or NULL. */
 struct wrapper_device_memory {
-   struct AHardwareBuffer *ahardware_buffer;
    struct wrapper_device *device;
-   struct list_head link;
-   int fd;
-   void *map_address;
-   size_t map_size;
-   size_t alloc_size;
+   struct list_head link;          /* device->device_memory_list: device teardown */
+   int fd;                         /* the dma-buf */
    VkDeviceMemory dispatch_handle;
    const VkAllocationCallbacks *alloc;
+   size_t alloc_size;              /* as the application asked for it */
+   bool cached;                    /* from the cached heap */
+   bool maintain;                  /* flush / invalidate need CPU cache maintenance */
+   uint32_t type_index;            /* memory type the application asked for */
+
+   simple_mtx_t lock;              /* the CPU mapping below */
+   void *map_address;              /* start of the CPU mapping, NULL when there is none */
+   size_t map_size;                /* bytes of the mapping (page rounded) */
+   size_t map_offset;              /* memory offset that map_address corresponds to */
+   bool map_placed;                /* mapped at an address the application chose */
+   bool app_mapped;                /* the application holds the mapping (vkMapMemory..vkUnmapMemory);
+                                    * an unplaced mapping is kept after the unmap and reused */
 };
 
 
@@ -329,23 +397,38 @@ void destroy_physical_device(struct vk_physical_device *pdevice);
 void
 wrapper_setup_device_features(struct wrapper_physical_device *physical_device);
 
-/* Drops the wrapper's AHardwareBuffer references of every still-tracked
- * allocation (device teardown). */
+/* ---- device memory (wrapper_device_memory.c) ---- */
+
+/* Opens the dma-buf heaps. Returns true when host-visible memory can be backed
+ * by a dma-buf: a heap is there and the driver imports dma-bufs natively
+ * (emulate_map_placed is decided by the caller from the result). */
+bool
+wrapper_memory_init_physical(struct wrapper_physical_device *pdevice);
+
+void
+wrapper_memory_finish_physical(struct wrapper_physical_device *pdevice);
+
+/* vkCreateDevice: the allocation table. Returns false when out of memory. */
+bool
+wrapper_memory_init_device(struct wrapper_device *device);
+
+/* vkDestroyDevice: frees every still-tracked allocation, prints the counters
+ * and releases the table. Safe on a device that never got a table. */
 void
 wrapper_device_memory_destroy_all(struct wrapper_device *device);
 
-/* Destroy one tracked AHardwareBuffer allocation record. */
-void
-wrapper_device_memory_destroy(struct wrapper_device_memory *mem);
+/* ---- GPU / policy (wrapper_physical_device.c) ---- */
 
-uint32_t
-wrapper_select_device_memory_type(struct wrapper_device *device,
-                                  VkMemoryPropertyFlags flags);
+/* Is this an Arm Mali (or Immortalis) GPU? Decided from what the native driver
+ * reports, never from an override. */
+bool
+wrapper_gpu_is_mali(uint32_t vendor_id, VkDriverId driver_id, const char *device_name);
 
-VkResult
-wrapper_device_memory_create(struct wrapper_device *device,
-                             const VkAllocationCallbacks *alloc,
-                             struct wrapper_device_memory **out_mem);
+/* Asks the native driver about one of its physical devices. */
+bool
+wrapper_native_gpu_is_mali(PFN_vkGetInstanceProcAddr get_instance_proc_addr,
+                           VkInstance native_instance, VkPhysicalDevice native_device,
+                           char *name, size_t name_size);
 
 /* ---- persistent pipeline cache (wrapper_pipeline_cache.c) ---- */
 struct wrapper_pcache;

@@ -116,6 +116,10 @@ struct wrapper_physical_device {
 
    bool is_vkd3d;
    bool is_mali;
+   /* The driver's own VK_EXT_multi_draw maxMultiDrawCount; 0 when the driver
+    * does not have the extension. The multi-draw engine splits a command above
+    * it into legal native calls (wrapper_multidraw.c). */
+   uint32_t native_max_multi_draw_count;
    bool emulate_imageless_framebuffer;
    bool emulate_vulkan13;
    /* VK_EXT_map_memory_placed is backed by the wrapper (dma-buf memory the

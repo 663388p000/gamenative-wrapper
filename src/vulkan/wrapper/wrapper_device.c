@@ -802,22 +802,72 @@ wrapper_destroy_null_resources(struct wrapper_device *device)
    device->null_buffer_memory = VK_NULL_HANDLE;
 }
 
-VKAPI_ATTR void VKAPI_CALL
-wrapper_UpdateDescriptorSets(VkDevice _device, uint32_t descriptorWriteCount,
-                             const VkWriteDescriptorSet *pDescriptorWrites,
-                             uint32_t descriptorCopyCount,
-                             const VkCopyDescriptorSet *pDescriptorCopies)
+/* Does one of the writes name a null resource that the nullDescriptor emulation
+ * has to replace?  These are exactly the cases the replacement below changes, so
+ * a call for which this says no reaches the driver as the application made it.
+ * Descriptor updates are among the busiest calls a D3D translation layer makes
+ * (vkd3d-proton writes one descriptor per view it creates) and a null resource is
+ * the exception, so the common call must not allocate anything. */
+static bool
+wrapper_writes_hold_null(const VkWriteDescriptorSet *writes, uint32_t count)
 {
-   VK_FROM_HANDLE(wrapper_device, device, _device);
+   for (uint32_t i = 0; i < count; i++) {
+      const VkWriteDescriptorSet *w = &writes[i];
+      const uint32_t n = w->descriptorCount;
 
-   if (!device->emulate_null_descriptor || descriptorWriteCount == 0) {
+      switch (w->descriptorType) {
+      case VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER:
+      case VK_DESCRIPTOR_TYPE_STORAGE_BUFFER:
+      case VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER_DYNAMIC:
+      case VK_DESCRIPTOR_TYPE_STORAGE_BUFFER_DYNAMIC:
+         for (uint32_t j = 0; w->pBufferInfo && j < n; j++)
+            if (w->pBufferInfo[j].buffer == VK_NULL_HANDLE)
+               return true;
+         break;
+      case VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE:
+      case VK_DESCRIPTOR_TYPE_STORAGE_IMAGE:
+      case VK_DESCRIPTOR_TYPE_INPUT_ATTACHMENT:
+         for (uint32_t j = 0; w->pImageInfo && j < n; j++)
+            if (w->pImageInfo[j].imageView == VK_NULL_HANDLE)
+               return true;
+         break;
+      case VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER:
+         for (uint32_t j = 0; w->pImageInfo && j < n; j++)
+            if (w->pImageInfo[j].imageView == VK_NULL_HANDLE ||
+                w->pImageInfo[j].sampler == VK_NULL_HANDLE)
+               return true;
+         break;
+      case VK_DESCRIPTOR_TYPE_SAMPLER:
+         for (uint32_t j = 0; w->pImageInfo && j < n; j++)
+            if (w->pImageInfo[j].sampler == VK_NULL_HANDLE)
+               return true;
+         break;
+      default:
+         break;
+      }
+   }
+
+   return false;
+}
+
+/* The writes with every null resource swapped for the canonical zero resource. A
+ * write that cannot be copied (out of memory) goes through as the application
+ * made it. */
+static void
+wrapper_update_descriptor_sets_without_null(struct wrapper_device *device,
+                                            uint32_t descriptorWriteCount,
+                                            const VkWriteDescriptorSet *pDescriptorWrites,
+                                            uint32_t descriptorCopyCount,
+                                            const VkCopyDescriptorSet *pDescriptorCopies)
+{
+   VkWriteDescriptorSet *writes =
+      malloc(sizeof(VkWriteDescriptorSet) * descriptorWriteCount);
+
+   if (!writes) {
       device->dispatch_table.UpdateDescriptorSets(device->dispatch_handle,
          descriptorWriteCount, pDescriptorWrites, descriptorCopyCount, pDescriptorCopies);
       return;
    }
-
-   VkWriteDescriptorSet *writes =
-      malloc(sizeof(VkWriteDescriptorSet) * descriptorWriteCount);
    memcpy(writes, pDescriptorWrites, sizeof(VkWriteDescriptorSet) * descriptorWriteCount);
 
    for (uint32_t i = 0; i < descriptorWriteCount; i++) {
@@ -828,7 +878,9 @@ wrapper_UpdateDescriptorSets(VkDevice _device, uint32_t descriptorWriteCount,
       case VK_DESCRIPTOR_TYPE_STORAGE_BUFFER:
       case VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER_DYNAMIC:
       case VK_DESCRIPTOR_TYPE_STORAGE_BUFFER_DYNAMIC: {
-         VkDescriptorBufferInfo *bi = malloc(sizeof(*bi) * n);
+         VkDescriptorBufferInfo *bi = w->pBufferInfo ? malloc(sizeof(*bi) * n) : NULL;
+         if (!bi)
+            break;
          memcpy(bi, w->pBufferInfo, sizeof(*bi) * n);
          for (uint32_t j = 0; j < n; j++)
             if (bi[j].buffer == VK_NULL_HANDLE) {
@@ -843,7 +895,9 @@ wrapper_UpdateDescriptorSets(VkDevice _device, uint32_t descriptorWriteCount,
       case VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER:
       case VK_DESCRIPTOR_TYPE_INPUT_ATTACHMENT:
       case VK_DESCRIPTOR_TYPE_SAMPLER: {
-         VkDescriptorImageInfo *ii = malloc(sizeof(*ii) * n);
+         VkDescriptorImageInfo *ii = w->pImageInfo ? malloc(sizeof(*ii) * n) : NULL;
+         if (!ii)
+            break;
          memcpy(ii, w->pImageInfo, sizeof(*ii) * n);
          for (uint32_t j = 0; j < n; j++) {
             if ((w->descriptorType != VK_DESCRIPTOR_TYPE_SAMPLER) &&
@@ -877,6 +931,68 @@ wrapper_UpdateDescriptorSets(VkDevice _device, uint32_t descriptorWriteCount,
 }
 
 VKAPI_ATTR void VKAPI_CALL
+wrapper_UpdateDescriptorSets(VkDevice _device, uint32_t descriptorWriteCount,
+                             const VkWriteDescriptorSet *pDescriptorWrites,
+                             uint32_t descriptorCopyCount,
+                             const VkCopyDescriptorSet *pDescriptorCopies)
+{
+   VK_FROM_HANDLE(wrapper_device, device, _device);
+
+   if (!device->emulate_null_descriptor || descriptorWriteCount == 0 ||
+       !wrapper_writes_hold_null(pDescriptorWrites, descriptorWriteCount)) {
+      device->dispatch_table.UpdateDescriptorSets(device->dispatch_handle,
+         descriptorWriteCount, pDescriptorWrites, descriptorCopyCount, pDescriptorCopies);
+      return;
+   }
+
+   wrapper_update_descriptor_sets_without_null(device, descriptorWriteCount,
+      pDescriptorWrites, descriptorCopyCount, pDescriptorCopies);
+}
+
+/* Vertex-buffer bindings that fit in the caller's stack frame: a device has at
+ * most maxVertexInputBindings (32 on the drivers this wrapper runs on) of them. */
+#define WRAPPER_VERTEX_BINDINGS_ON_STACK 32
+
+/* With the nullDescriptor emulation, the buffer list with every VK_NULL_HANDLE
+ * replaced by the canonical zero buffer -- or NULL when the list holds none (or
+ * the emulation is off), in which case the application's own array is passed on
+ * untouched.  Binding vertex buffers happens for nearly every draw state change,
+ * and a null binding is the exception, so the common call allocates nothing; a
+ * list that does hold one is built in `stack` when it fits, else in *heap (which
+ * the caller frees). */
+static VkBuffer *
+wrapper_vertex_buffers_without_null(const struct wrapper_device *device,
+                                    const VkBuffer *pBuffers, uint32_t count,
+                                    VkBuffer *stack, VkBuffer **heap)
+{
+   VkBuffer *bufs;
+   uint32_t i;
+
+   *heap = NULL;
+   if (!device->emulate_null_descriptor || !pBuffers)
+      return NULL;
+
+   for (i = 0; i < count; i++)
+      if (pBuffers[i] == VK_NULL_HANDLE)
+         break;
+   if (i == count)
+      return NULL;
+
+   if (count <= WRAPPER_VERTEX_BINDINGS_ON_STACK) {
+      bufs = stack;
+   } else {
+      bufs = malloc(sizeof(VkBuffer) * count);
+      if (!bufs)
+         return NULL;
+      *heap = bufs;
+   }
+
+   for (i = 0; i < count; i++)
+      bufs[i] = pBuffers[i] ? pBuffers[i] : device->null_buffer;
+   return bufs;
+}
+
+VKAPI_ATTR void VKAPI_CALL
 wrapper_CmdBindVertexBuffers2(VkCommandBuffer commandBuffer, uint32_t firstBinding,
                              uint32_t bindingCount, const VkBuffer *pBuffers,
                              const VkDeviceSize *pOffsets, const VkDeviceSize *pSizes,
@@ -884,12 +1000,10 @@ wrapper_CmdBindVertexBuffers2(VkCommandBuffer commandBuffer, uint32_t firstBindi
 {
    VK_FROM_HANDLE(wrapper_command_buffer, wcb, commandBuffer);
    struct wrapper_device *device = wcb->device;
-   VkBuffer *bufs = NULL;
-   if (device->emulate_null_descriptor && pBuffers) {
-      bufs = malloc(sizeof(VkBuffer) * bindingCount);
-      for (uint32_t i = 0; i < bindingCount; i++)
-         bufs[i] = pBuffers[i] ? pBuffers[i] : device->null_buffer;
-   }
+   VkBuffer stack_bufs[WRAPPER_VERTEX_BINDINGS_ON_STACK];
+   VkBuffer *heap_bufs = NULL;
+   VkBuffer *bufs = wrapper_vertex_buffers_without_null(device, pBuffers, bindingCount,
+                                                        stack_bufs, &heap_bufs);
    if (device->dispatch_table.CmdBindVertexBuffers2)
       device->dispatch_table.CmdBindVertexBuffers2(wcb->dispatch_handle,
          firstBinding, bindingCount, bufs ? bufs : pBuffers, pOffsets, pSizes,
@@ -899,7 +1013,7 @@ wrapper_CmdBindVertexBuffers2(VkCommandBuffer commandBuffer, uint32_t firstBindi
       device->dispatch_table.CmdBindVertexBuffers2EXT(wcb->dispatch_handle,
          firstBinding, bindingCount, bufs ? bufs : pBuffers, pOffsets, pSizes,
          pStrides);
-   free(bufs);
+   free(heap_bufs);
 }
 
 /* Core 1.3 dynamic state may be supplied by EXT_extended_dynamic_state{,2} on
@@ -1065,15 +1179,13 @@ wrapper_CmdBindVertexBuffers(VkCommandBuffer commandBuffer, uint32_t firstBindin
 {
    VK_FROM_HANDLE(wrapper_command_buffer, wcb, commandBuffer);
    struct wrapper_device *device = wcb->device;
-   VkBuffer *bufs = NULL;
-   if (device->emulate_null_descriptor && pBuffers) {
-      bufs = malloc(sizeof(VkBuffer) * bindingCount);
-      for (uint32_t i = 0; i < bindingCount; i++)
-         bufs[i] = pBuffers[i] ? pBuffers[i] : device->null_buffer;
-   }
+   VkBuffer stack_bufs[WRAPPER_VERTEX_BINDINGS_ON_STACK];
+   VkBuffer *heap_bufs = NULL;
+   VkBuffer *bufs = wrapper_vertex_buffers_without_null(device, pBuffers, bindingCount,
+                                                        stack_bufs, &heap_bufs);
    device->dispatch_table.CmdBindVertexBuffers(wcb->dispatch_handle, firstBinding,
       bindingCount, bufs ? bufs : pBuffers, pOffsets);
-   free(bufs);
+   free(heap_bufs);
 }
 
 
@@ -3994,30 +4106,44 @@ wrapper_CreateShaderModule(VkDevice _device,
    static int wrapper_no_remove_clip_distance = -1;
    static int wrapper_no_patch_OpConstComp = -1;
 
+   /* Read once.  Shader modules are created on several threads at once; the
+    * atomics keep the first reads from racing on the plain ints (every thread
+    * computes the same value). */
+   int no_clip = __atomic_load_n(&wrapper_no_remove_clip_distance, __ATOMIC_RELAXED);
+   if (no_clip == -1) {
+      no_clip = getenv(WRAPPER_ENV_NO_REMOVE_CLIP_DISTANCE) &&
+                atoi(getenv(WRAPPER_ENV_NO_REMOVE_CLIP_DISTANCE));
+      __atomic_store_n(&wrapper_no_remove_clip_distance, no_clip, __ATOMIC_RELAXED);
+   }
 
-   if (wrapper_no_remove_clip_distance == -1)
-      wrapper_no_remove_clip_distance = getenv(WRAPPER_ENV_NO_REMOVE_CLIP_DISTANCE) && atoi(getenv(WRAPPER_ENV_NO_REMOVE_CLIP_DISTANCE));
+   int no_composite = __atomic_load_n(&wrapper_no_patch_OpConstComp, __ATOMIC_RELAXED);
+   if (no_composite == -1) {
+      no_composite = getenv(WRAPPER_ENV_NO_PATCH_OPCONSTCOMP) &&
+                     atoi(getenv(WRAPPER_ENV_NO_PATCH_OPCONSTCOMP));
+      __atomic_store_n(&wrapper_no_patch_OpConstComp, no_composite, __ATOMIC_RELAXED);
+   }
 
-   if (wrapper_no_patch_OpConstComp == -1)
-      wrapper_no_patch_OpConstComp = getenv(WRAPPER_ENV_NO_PATCH_OPCONSTCOMP) && atoi(getenv(WRAPPER_ENV_NO_PATCH_OPCONSTCOMP));
-      
    VkShaderModuleCreateInfo create_info = *pCreateInfo;
    uint32_t *patched_code = NULL;
 
-   simple_mtx_lock(&device->resource_mutex);
-
-   if (device->physical->driver_properties.driverID == VK_DRIVER_ID_ARM_PROPRIETARY) {
+   /* ARM's compiler needs two SPIR-V workarounds.  They edit a private copy of
+    * the module and read nothing the wrapper shares, so they run without any
+    * lock.  They used to run under resource_mutex, the lock every
+    * vkQueueSubmit (fence lookup), vkCreateBuffer, vkCreateImage and
+    * vkAllocateCommandBuffers takes: DXVK and vkd3d-proton compile their shaders
+    * on worker threads, every module was copied and scanned twice while that lock
+    * was held, and the submit thread waited behind each one of them. */
+   if (device->physical->driver_properties.driverID == VK_DRIVER_ID_ARM_PROPRIETARY &&
+       (!no_composite || !no_clip)) {
       uint32_t *code = malloc(create_info.codeSize);
       if (code) {
          memcpy(code, create_info.pCode, create_info.codeSize);
-         if (!wrapper_no_patch_OpConstComp) patch_OpConstantComposite_to_OpSpecConstantComposite(code, create_info.codeSize / sizeof(uint32_t));
-         if (!wrapper_no_remove_clip_distance) remove_ClipDistance(code, &create_info.codeSize);
+         if (!no_composite) patch_OpConstantComposite_to_OpSpecConstantComposite(code, create_info.codeSize / sizeof(uint32_t));
+         if (!no_clip) remove_ClipDistance(code, &create_info.codeSize);
          create_info.pCode = code;
          patched_code = code;
       }
    }
-
-   simple_mtx_unlock(&device->resource_mutex);
 
    if (WRAPPER_LOG_LEVEL(shader))
       dump_shader_code(create_info.pCode, create_info.codeSize);

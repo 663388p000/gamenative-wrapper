@@ -36,9 +36,49 @@ namespace OpType {
 	static const uint32_t OpTypeVector = 23;
 }
 
+/* Does the module hold an instruction remove_ClipDistance() would delete?  A
+ * read-only walk with the same stop conditions, the same bounds and the same
+ * tests as the deleting walk below.  Almost no shader names ClipDistance, and
+ * for those the copy of the whole module and the write-back that follow are
+ * pure overhead on the thread that compiles the shader. */
+static bool
+has_ClipDistance(const uint32_t *pCode, size_t words)
+{
+   size_t offset = 5;
+
+   while (offset < words) {
+      const uint32_t instruction = pCode[offset];
+      const uint32_t length = instruction >> 16;
+      const uint32_t opcode = instruction & 0xffffu;
+
+      if (length == 0 || offset + length > words)
+         break;
+
+      if (opcode == OpCode::OpCapability && offset + 1 < words &&
+          pCode[offset + 1] == Capability::ClipDistance)
+         return true;
+
+      if (opcode == OpCode::OpDecorate && offset + 3 < words &&
+          pCode[offset + 2] == Decoration::Builtin &&
+          pCode[offset + 3] == Decoration::Literals::ClipDistance)
+         return true;
+
+      offset += length;
+   }
+
+   return false;
+}
+
 void
 remove_ClipDistance(uint32_t *pCode, size_t *codeSize)
 {
+   /* Nothing to delete: the module is left as it is (only a size that is not a
+    * whole number of words is rounded down, as the write-back below does). */
+   if (!has_ClipDistance(pCode, *codeSize / sizeof(uint32_t))) {
+      *codeSize -= *codeSize % sizeof(uint32_t);
+      return;
+   }
+
    uint32_t offset = 5;
    std::vector<uint32_t> code(pCode, pCode + (*codeSize / sizeof(uint32_t)));
    std::map<uint32_t, uint32_t> instructions;
@@ -51,14 +91,17 @@ remove_ClipDistance(uint32_t *pCode, size_t *codeSize)
       if (length == 0 || offset + length > code.size())
          break;
 
-      if (opcode == OpCode::OpCapability) {
+      /* The operand reads are bounded by the end of the module, exactly as in
+       * has_ClipDistance() (a truncated instruction at the very end used to be
+       * read past the end of the copy). */
+      if (opcode == OpCode::OpCapability && offset + 1 < code.size()) {
          uint32_t capability = code[offset + 1];
          if (capability == Capability::ClipDistance) {
             instructions.insert({offset, length});
          }
       }
 
-      if (opcode == OpCode::OpDecorate) {
+      if (opcode == OpCode::OpDecorate && offset + 3 < code.size()) {
          uint32_t decoration = code[offset + 2];
          if (decoration == Decoration::Builtin) {
             uint32_t literal = code[offset + 3];
@@ -67,14 +110,14 @@ remove_ClipDistance(uint32_t *pCode, size_t *codeSize)
             }
          }
       }
-      
+
       offset += length;
    }
- 
+
    for (auto it = instructions.rbegin(); it != instructions.rend(); it++) {
       code.erase(code.begin() + it->first, code.begin() + it->first + it->second);
    }
-   
+
    *codeSize = sizeof(uint32_t) * code.size();
    memcpy(pCode, code.data(), *codeSize);
 }

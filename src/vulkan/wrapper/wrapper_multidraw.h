@@ -1,12 +1,12 @@
 /*
- * Multi-draw engine: multiDrawIndirect on GPUs that do not have it.
- * Design notes and the implementation are in wrapper_multidraw.c; the switches
- * are in wrapper_config.h.
+ * Multi-draw engine: multiDrawIndirect and VK_EXT_multi_draw on GPUs that do not
+ * have them. Design notes and the implementation are in wrapper_multidraw.c; the
+ * one set of switches is in wrapper_config.h.
  *
- * The two commands the engine owns, wrapper_CmdDrawIndirect() and
- * wrapper_CmdDrawIndexedIndirect(), are declared in wrapper_private.h because
- * the generated trampolines call them; so are the two VK_EXT_multi_draw
- * commands that live in the same file.
+ * The commands the engine owns, wrapper_CmdDrawIndirect(),
+ * wrapper_CmdDrawIndexedIndirect(), wrapper_CmdDrawMultiEXT() and
+ * wrapper_CmdDrawMultiIndexedEXT(), are declared in wrapper_private.h because the
+ * generated trampolines call them.
  */
 #ifndef WRAPPER_MULTIDRAW_H
 #define WRAPPER_MULTIDRAW_H
@@ -18,20 +18,12 @@
 struct wrapper_device;
 struct wrapper_physical_device;
 
-/* Should the engine back multiDrawIndirect on this physical device? Policy only
- * (wrapper_config.h switches and the kind of application); the caller has
- * already established that the driver does not have the feature. */
+/* Should the engine back multiDrawIndirect, or stand in for VK_EXT_multi_draw,
+ * on this physical device? Policy only (wrapper_config.h switches and the kind
+ * of application); the caller has already established that the driver does not
+ * have the feature / the extension. One policy for the whole engine. */
 bool
 wrapper_multidraw_wanted(const struct wrapper_physical_device *pdevice);
-
-/* Should the wrapper stand in for VK_EXT_multi_draw on this physical device?
- * Policy only (wrapper_config.h switches and the kind of application); the
- * caller has already established that the driver does not have the extension.
- * The commands themselves, wrapper_CmdDrawMultiEXT() and
- * wrapper_CmdDrawMultiIndexedEXT(), are declared in wrapper_private.h; they
- * forward to the driver whenever it has the extension. */
-bool
-wrapper_multidraw_ext_wanted(const struct wrapper_physical_device *pdevice);
 
 /* Every shader module the application creates passes through here (the
  * original SPIR-V, before any workaround) so the engine can tell when a shader

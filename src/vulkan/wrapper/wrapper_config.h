@@ -12,11 +12,19 @@
 
 /* robustBufferAccess2 and robustImageAccess2 are native-only: bounds checking
  * cannot be reproduced outside the GPU, so there are deliberately no fake
- * switches for them. multiDrawIndirect is different -- it has a real
- * emulation (wrapper_multidraw.c) and its own switches below. */
+ * switches for them. multiDrawIndirect and VK_EXT_multi_draw are different --
+ * they have a real emulation, the multi-draw engine (wrapper_multidraw.c), and
+ * its switches below. */
 
 /* ------------------------------------------------------------------------
- * multiDrawIndirect engine (wrapper_multidraw.c)
+ * Multi-draw engine (wrapper_multidraw.c)
+ *
+ * One engine and one set of switches for both ways of drawing many things
+ * with one command:
+ *   multiDrawIndirect   vkCmdDrawIndirect / vkCmdDrawIndexedIndirect
+ *   VK_EXT_multi_draw   vkCmdDrawMultiEXT / vkCmdDrawMultiIndexedEXT
+ * Native first: a driver that has the feature or the extension is used as it
+ * is; the engine only backs what the driver lacks.
  *
  * Plain compile-time switches: edit the number, rebuild. Nothing in this
  * section is read from the environment.
@@ -24,41 +32,51 @@
 
 /* Master switch.
  * 1: when the driver has no multiDrawIndirect, the engine backs it and the
- *    wrapper reports it (feature and maxDrawIndirectCount) to the application.
- * 0: the feature is reported only when the driver has it, and
- *    vkCmdDrawIndirect / vkCmdDrawIndexedIndirect are forwarded untouched. */
+ *    wrapper reports it (feature and maxDrawIndirectCount) to the application;
+ *    when the driver has no VK_EXT_multi_draw, the engine provides the
+ *    extension (extension, multiDraw feature, maxMultiDrawCount).
+ * 0: both are reported only when the driver has them, and the commands are
+ *    forwarded untouched. */
 #define WRAPPER_CONFIG_MULTI_DRAW_INDIRECT_EMULATION 1
 
-/* Report the emulated feature to Direct3D translation layers (DXVK, vkd3d)
- * only.
- * 1: other applications keep seeing "no multiDrawIndirect" and use their own
- *    single-draw path. The emulation cannot reproduce DrawIndex (gl_DrawID),
- *    which native Vulkan renderers do read.
- * 0: every application sees the feature. */
-#define WRAPPER_CONFIG_MULTIDRAW_D3D_ONLY 0
+/* Report the emulated feature and extension to Direct3D translation layers
+ * (DXVK, vkd3d) only.
+ * 1: other applications keep seeing "no multiDrawIndirect" and "no
+ *    VK_EXT_multi_draw" and use their own single-draw path. The emulation
+ *    cannot reproduce DrawIndex (gl_DrawID), which native Vulkan renderers do
+ *    read.
+ * 0: every application sees them. */
+#define WRAPPER_CONFIG_MULTIDRAW_D3D_ONLY 1
 
 /* Check every multi-draw command before it reaches the driver and drop the
- * draws the GPU could not read safely (past the end of the indirect buffer, on
- * a misaligned address).
+ * draws that could not be read safely:
+ *   indirect commands   past the end of the indirect buffer, on a misaligned
+ *                       address;
+ *   VK_EXT_multi_draw   no entry array, an entry array whose address arithmetic
+ *                       would wrap; entries that draw nothing are not sent when
+ *                       the engine itself sends the entries.
  * 0: send the draws exactly as the application gave them. */
 #define WRAPPER_CONFIG_MULTIDRAW_FIX_DRAWS 1
 
-/* The driver has multiDrawIndirect natively: merge the draws of a command that
- * exceeds maxDrawIndirectCount into the fewest legal native calls instead of
- * one illegal call.
+/* The driver has multiDrawIndirect (or VK_EXT_multi_draw) natively: split the
+ * draws of a command that exceeds maxDrawIndirectCount (maxMultiDrawCount) into
+ * the fewest legal native calls instead of one illegal call.
  * 0: native drivers get every command untouched. */
 #define WRAPPER_CONFIG_MULTIDRAW_MERGE_NATIVE 1
 
-/* Log lines (level "info"): first use, each kind of fix once, a shader that
- * reads DrawIndex, and a summary when the device is destroyed. */
+/* Log lines (level "info"): first use of each command, each kind of fix once, a
+ * shader that reads DrawIndex, and a summary when the device is destroyed. */
 #define WRAPPER_CONFIG_MULTIDRAW_DIAG_LOG 1
 
-/* maxDrawIndirectCount reported while emulating. 65535 is the Vulkan minimum
- * for a driver that has the feature; it cannot be set lower. */
+/* maxDrawIndirectCount reported while emulating, and maxMultiDrawCount while
+ * the engine stands in for VK_EXT_multi_draw. 65535 is the Vulkan minimum of
+ * maxDrawIndirectCount for a driver that has the feature; it cannot be set
+ * lower. */
 #define WRAPPER_CONFIG_MULTIDRAW_ADVERTISED_MAX_COUNT 65535u
 
-/* Safety cap, always on: the most draws one command may send (the rest is
- * dropped and logged). Must not be lower than the advertised maximum. */
+/* Safety cap, always on: the most draws one command, of either kind, may send
+ * (the rest is dropped and logged). Must not be lower than the advertised
+ * maximum. */
 #define WRAPPER_CONFIG_MULTIDRAW_MAX_SUBDRAWS (1u << 20)
 
 /* ------------------------------------------------------------------------
@@ -92,35 +110,6 @@
  *    says so once per GPU.
  * 0: never lowered. */
 #define WRAPPER_CONFIG_VULKAN13_EMULATION 1
-
-/* ------------------------------------------------------------------------
- * VK_EXT_multi_draw (wrapper_multidraw.c)
- *
- * Native first: when the driver exposes the extension it is forwarded as it
- * is and none of this is used.  Plain compile-time switches.
- * ---------------------------------------------------------------------- */
-
-/* 1: a driver without VK_EXT_multi_draw gets the extension from the wrapper
- *    (extension, multiDraw feature, maxMultiDrawCount property;
- *    vkCmdDrawMultiEXT / vkCmdDrawMultiIndexedEXT become a run of native
- *    single draws, in the original order).
- * 0: the extension is reported only when the driver has it. */
-#define WRAPPER_CONFIG_MULTI_DRAW_EXT_EMULATION 1
-
-/* Report the emulated extension to Direct3D translation layers (DXVK, vkd3d)
- * only.  The emulation cannot reproduce DrawIndex (gl_DrawID): it reads 0 for
- * every draw of the command, which a Vulkan-native renderer might use.
- * 0: every application sees the extension. */
-#define WRAPPER_CONFIG_MULTI_DRAW_EXT_D3D_ONLY 0
-
-/* maxMultiDrawCount reported while emulating (the Vulkan minimum is 1; real
- * drivers report 2048).  A larger command is split transparently, so the value
- * is only a hint to the application. */
-#define WRAPPER_CONFIG_MULTI_DRAW_EXT_MAX_COUNT 2048u
-
-/* Safety cap, always on: the most draws one vkCmdDrawMultiEXT may send (the
- * rest is dropped and logged). */
-#define WRAPPER_CONFIG_MULTI_DRAW_EXT_MAX_SUBDRAWS (1u << 20)
 
 /* ------------------------------------------------------------------------
  * Device memory (wrapper_device_memory.c)

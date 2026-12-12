@@ -515,6 +515,22 @@ VkResult enumerate_physical_device(struct vk_instance *_instance)
       pdevice->dispatch_table.GetPhysicalDeviceProperties2(
          pdevice->dispatch_handle, &pdevice->properties2);
 
+      /* The driver's own VK_EXT_multi_draw limit, for the multi-draw engine. */
+      pdevice->native_max_multi_draw_count = 0;
+      if (pdevice->base_supported_extensions.EXT_multi_draw) {
+         VkPhysicalDeviceMultiDrawPropertiesEXT multi_draw = {
+            .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MULTI_DRAW_PROPERTIES_EXT,
+         };
+         VkPhysicalDeviceProperties2 multi_draw_p2 = {
+            .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2,
+            .pNext = &multi_draw,
+         };
+
+         pdevice->dispatch_table.GetPhysicalDeviceProperties2(
+            pdevice->dispatch_handle, &multi_draw_p2);
+         pdevice->native_max_multi_draw_count = multi_draw.maxMultiDrawCount;
+      }
+
       pdevice->is_mali = wrapper_gpu_is_mali(pdevice->properties2.properties.vendorID,
                                              pdevice->driver_properties.driverID,
                                              pdevice->properties2.properties.deviceName);
@@ -908,7 +924,7 @@ wrapper_GetPhysicalDeviceProperties2(VkPhysicalDevice physicalDevice,
           * has the extension already filled in its own limit. */
          if (pdevice->emu.multi_draw_ext)
             ((VkPhysicalDeviceMultiDrawPropertiesEXT *)prop)->maxMultiDrawCount =
-               WRAPPER_CONFIG_MULTI_DRAW_EXT_MAX_COUNT;
+               WRAPPER_CONFIG_MULTIDRAW_ADVERTISED_MAX_COUNT;
          break;
       }
       case VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MAP_MEMORY_PLACED_PROPERTIES_EXT:

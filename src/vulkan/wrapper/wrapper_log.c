@@ -144,9 +144,19 @@ static void parse_wrapper_debug_str(const char *wrapper_log_level_env) {
 }
 
 int get_wrapper_log_level(const char *option) {
-    uint64_t flag = get_debug_flag(option);
+    /* Logging is off unless WRAPPER_LOG_LEVEL asks for something.  Every
+     * WRAPPER_LOG() call site tests its level here, hot paths included, and
+     * resolving the level name is a string search: with nothing enabled the
+     * answer is no without it. */
+    const uint64_t mask = __atomic_load_n(&wrapper_log_mask, __ATOMIC_RELAXED);
+    uint64_t flag;
 
-    if (wrapper_log_mask & flag)
+    if (!mask)
+       return 0;
+
+    flag = get_debug_flag(option);
+
+    if (mask & flag)
        return 1;
 
     return 0;

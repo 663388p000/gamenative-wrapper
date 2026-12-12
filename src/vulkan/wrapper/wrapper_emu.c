@@ -25,10 +25,11 @@
  *                        could not read safely. DrawIndex/gl_DrawID reads 0
  *                        there, so the feature is offered to DXVK / vkd3d only
  *                        (wrapper_config.h).
- *   VK_EXT_multi_draw    vkCmdDrawMultiEXT / vkCmdDrawMultiIndexedEXT: one
- *                        native draw per entry, in order (wrapper_multidraw.c).
- *                        Only when the driver does not have the extension;
- *                        DrawIndex reads 0 there.
+ *   VK_EXT_multi_draw    vkCmdDrawMultiEXT / vkCmdDrawMultiIndexedEXT on the
+ *                        same multi-draw engine and the same switches
+ *                        (wrapper_multidraw.c): one native draw per entry, in
+ *                        order. Only when the driver does not have the
+ *                        extension; DrawIndex reads 0 there.
  *   multiViewport        not emulated; native driver support is required.
  *   depthClamp           only when the driver lacks it: depthClampEnable
  *                        becomes depthClipEnable = false (VK_EXT_depth_clip_enable).
@@ -145,10 +146,10 @@ wrapper_emu_init_physical(struct wrapper_physical_device *pdevice)
       if (!base->multiDrawIndirect && wrapper_multidraw_wanted(pdevice))
          emu->multi_draw_indirect = true;
 
-      /* VK_EXT_multi_draw: the driver does not have the extension and the
-       * wrapper stands in for it (one native draw per entry). Policy is in
-       * wrapper_config.h, see wrapper_multidraw_ext_wanted(). */
-      if (!ext->EXT_multi_draw && wrapper_multidraw_ext_wanted(pdevice)) {
+      /* VK_EXT_multi_draw: the driver does not have the extension and the same
+       * engine stands in for it (one native draw per entry), under the same
+       * policy as multiDrawIndirect: wrapper_multidraw_wanted(). */
+      if (!ext->EXT_multi_draw && wrapper_multidraw_wanted(pdevice)) {
          emu->multi_draw_ext = true;
          pdevice->vk.supported_extensions.EXT_multi_draw = true;
          sup->multiDraw = true;
@@ -167,7 +168,6 @@ wrapper_emu_init_physical(struct wrapper_physical_device *pdevice)
     * workaround would promise draws that nothing executes. */
    sup->multiDrawIndirect = base->multiDrawIndirect || emu->multi_draw_indirect;
    sup->multiDraw = base->multiDraw || emu->multi_draw_ext;
-   pdevice->vk.supported_extensions.EXT_multi_draw = ext->EXT_multi_draw || emu->multi_draw_ext;
 
    log_feature_plan(base, ext, sup, &pdevice->vk.supported_extensions, emu);
 }

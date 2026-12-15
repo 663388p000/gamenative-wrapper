@@ -488,6 +488,24 @@ wrapper_CreateInstance(const VkInstanceCreateInfo *pCreateInfo,
          wrapper_create_info.enabledLayerCount = enabled_layer_count;
          wrapper_create_info.ppEnabledLayerNames = enabled_layers;
 
+         /* A debug layer looks at (or records) every Vulkan call of the process.
+          * That commonly makes an application 10x-100x slower, and the person
+          * measuring FPS is usually the one who left "validation" in
+          * WRAPPER_LOG_LEVEL after a bug hunt, so say it where it cannot be
+          * missed: stderr (for a Wine process the per-game diag file) and the
+          * log. Nothing is changed -- the layer was asked for. */
+         fprintf(stderr,
+                 "[wrapper] WARNING: %s%s%s active (WRAPPER_LOG_LEVEL asks for it). "
+                 "It checks or records every Vulkan call and commonly makes an "
+                 "application 10x-100x slower: do not measure FPS like this -- "
+                 "take \"validation\" and \"apidump\" out of WRAPPER_LOG_LEVEL.\n",
+                 enable_validation ? "the validation layer" : "",
+                 enable_validation && enable_api_dump ? " and " : "",
+                 enable_api_dump ? "the api_dump layer" : "");
+         WRAPPER_LOG(info, "debug layer active (validation %d, apidump %d): "
+                     "Vulkan calls are much slower, FPS numbers are not valid",
+                     enable_validation, enable_api_dump);
+
          /* Best-practices settings only apply to the validation layer. */
          if (enable_validation) {
             static const VkBool32 settings_validate_best_practices = VK_TRUE;

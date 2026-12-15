@@ -3,10 +3,11 @@
  *
  * vkCmdDrawIndirect and vkCmdDrawIndexedIndirect with drawCount > 1 need the
  * multiDrawIndirect feature. The Mali driver does not have it (it reports
- * multiDrawIndirect = false, which limits drawCount to 1), so such a command is
- * invalid usage there and what the driver does with it is undefined. Direct3D 12
- * (vkd3d) asks for the feature outright. This engine sits between the
- * application and the driver for exactly those two commands.
+ * multiDrawIndirect = false, which limits drawCount to 1; a driver that sets
+ * the bit but keeps maxDrawIndirectCount at 1 is treated the same way), so such
+ * a command is invalid usage there and what the driver does with it is
+ * undefined. Direct3D 12 (vkd3d) asks for the feature outright. This engine
+ * sits between the application and the driver for exactly those two commands.
  *
  *   plan  The command is checked against what the CPU knows while it is
  *         recorded: the size of the buffer (wrapper_CreateBuffer keeps it), the
@@ -36,9 +37,9 @@
  * One difference to a native multi-draw remains: DrawIndex (gl_DrawID) restarts
  * at 0 for every native command, so a shader that reads it sees 0 instead of
  * the entry index. Direct3D has no draw index, so the shaders DXVK and vkd3d
- * translate do not read it; the feature is therefore advertised to them only
- * (WRAPPER_CONFIG_MULTIDRAW_D3D_ONLY), and every shader module is scanned: the
- * first one that does read DrawIndex is reported in the log.
+ * translate never read it. Every other application is offered the feature too
+ * unless WRAPPER_CONFIG_MULTIDRAW_D3D_ONLY is set, and every shader module is
+ * scanned: the first one that does read DrawIndex is reported in the log.
  *
  * VK_EXT_multi_draw (vkCmdDrawMultiEXT, vkCmdDrawMultiIndexedEXT) runs on this
  * same engine, with the same switches and the same plan / emit steps; only the
@@ -55,8 +56,8 @@
  *         fewest legal native calls: the counterpart of merging for
  *         multiDrawIndirect.
  *
- * DrawIndex reads 0 there for the reason given above, so the extension is
- * offered under the same policy (WRAPPER_CONFIG_MULTIDRAW_D3D_ONLY).
+ * DrawIndex reads 0 there for the reason given above; the extension is offered
+ * under the same policy (WRAPPER_CONFIG_MULTIDRAW_D3D_ONLY).
  */
 
 #include "wrapper_private.h"

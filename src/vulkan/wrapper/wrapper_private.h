@@ -65,7 +65,9 @@ VK_DEFINE_HANDLE_CASTS(wrapper_instance, vk.base, VkInstance,
  *                        shader (triangle -> edges / corners)
  *   depth_clamp          VK_EXT_depth_clip_enable (clip off == clamp); only
  *                        when the driver has no depthClamp itself
- *   multi_viewport       not emulated; native driver support is required
+ *   multi_viewport       the driver has no usable multiViewport (feature off or
+ *                        maxViewports == 1): offered with maxViewports raised,
+ *                        viewport / scissor counts cut to 1 before the driver
  *   multi_draw_indirect  multi-draw engine (wrapper_multidraw.c): one native
  *                        draw per entry, in order
  *   multi_draw_ext       VK_EXT_multi_draw: vkCmdDrawMultiEXT /
@@ -129,6 +131,14 @@ struct wrapper_physical_device {
     * (kernels without dma-heap) takes the uncached slot. */
    int dma_heap_fd[WRAPPER_DMA_HEAP_COUNT];
    bool dma_heap_is_ion;
+   /* The memory types the application sees are the driver's, except that the
+    * driver type `mem_split_src` appears twice: first as DEVICE_LOCAL only, then
+    * (the "twin", index mem_split_src + 1) with its real, host-visible
+    * properties; every later type moves up by one. Allocations of the first are
+    * left to the driver, only the twin is backed by a dma-buf. See
+    * wrapper_memory_plan_split() in wrapper_device_memory.c. */
+   bool mem_split;
+   uint32_t mem_split_src;
    VkPhysicalDevice dispatch_handle;
    VkPhysicalDeviceProperties2 properties2;
    VkPhysicalDeviceDriverProperties driver_properties;
@@ -167,11 +177,32 @@ struct wrapper_memory_stats {
    uint64_t slowest_us;
    uint64_t slow_allocs;        /* above WRAPPER_CONFIG_MEMORY_SLOW_ALLOC_US */
    uint64_t passthrough;        /* host-visible, left to the driver         */
+   uint64_t gpu_only;           /* device-local-only type: the driver's own, no dma-buf */
+   uint64_t heap_us;            /* of alloc_us: the dma-heap allocation      */
+   uint64_t import_us;          /* of alloc_us: the import into the driver   */
    uint64_t fallbacks;          /* dma-buf route failed, driver did it      */
    uint64_t maps, unmaps, map_reuse;
    uint64_t flushes, flush_bytes;
    uint64_t invalidates, invalidate_bytes;
    uint64_t lookups;
+};
+
+/* Frame timing (WRAPPER_CONFIG_FRAME_STATS_LOG): the calls an application waits
+ * in, counted and timed, written out once a second at log level "info". All
+ * fields are updated with relaxed atomics; no lock. */
+enum wrapper_frame_call {
+   WRAPPER_FRAME_PRESENT,
+   WRAPPER_FRAME_ACQUIRE,
+   WRAPPER_FRAME_SUBMIT,
+   WRAPPER_FRAME_WAIT,
+   WRAPPER_FRAME_CALL_COUNT,
+};
+
+struct wrapper_frame_stats {
+   uint64_t window_ns;                              /* start of the current one-second window */
+   uint64_t calls[WRAPPER_FRAME_CALL_COUNT];
+   uint64_t total_ns[WRAPPER_FRAME_CALL_COUNT];
+   uint64_t max_ns[WRAPPER_FRAME_CALL_COUNT];
 };
 
 struct wrapper_device {
@@ -196,7 +227,11 @@ struct wrapper_device {
    /* debugging switch (WRAPPER_BYPASS_SWAPCHAIN_PLACED): swapchain image
     * memory stays with the driver */
    bool memory_bypass_wsi;
+   /* memoryTypeBits the driver gives a dma-buf of each heap: the answer does not
+    * change from one buffer to the next, so it is asked for once (0 = not yet). */
+   uint32_t dmabuf_type_bits[WRAPPER_DMA_HEAP_COUNT];
    struct wrapper_memory_stats memory_stats;
+   struct wrapper_frame_stats frame_stats;
    struct hash_table_u64 *buffer_table;
    struct hash_table_u64 *image_table;
    struct hash_table_u64 *image_view_table;
@@ -411,6 +446,22 @@ wrapper_memory_init_physical(struct wrapper_physical_device *pdevice);
 
 void
 wrapper_memory_finish_physical(struct wrapper_physical_device *pdevice);
+
+/* Decides whether the memory types are split for the application (see
+ * struct wrapper_physical_device). Called once, after emulate_map_placed is
+ * known and before anything asks for the memory properties. */
+void
+wrapper_memory_plan_split(struct wrapper_physical_device *pdevice);
+
+/* Turns the driver's vkGetPhysicalDeviceMemoryProperties answer, in place, into
+ * what the application is shown. */
+void
+wrapper_memory_app_properties(const struct wrapper_physical_device *pdevice,
+                              VkPhysicalDeviceMemoryProperties *props);
+
+/* The same for a memoryTypeBits mask the driver returned. */
+uint32_t
+wrapper_memory_bits_to_app(const struct wrapper_physical_device *pdevice, uint32_t driver_bits);
 
 /* vkCreateDevice: the allocation table. Returns false when out of memory. */
 bool

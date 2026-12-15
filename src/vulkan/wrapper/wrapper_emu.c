@@ -23,14 +23,30 @@
  *                        (wrapper_multidraw.c) sends one native draw per
  *                        entry, in order, after removing the entries the GPU
  *                        could not read safely. DrawIndex/gl_DrawID reads 0
- *                        there, so the feature is offered to DXVK / vkd3d only
- *                        (wrapper_config.h).
+ *                        there (wrapper_config.h says who is offered it).
+ *                        Only when the driver does not have it: a driver has
+ *                        it when it reports the feature AND a
+ *                        maxDrawIndirectCount above 1.
  *   VK_EXT_multi_draw    vkCmdDrawMultiEXT / vkCmdDrawMultiIndexedEXT on the
  *                        same multi-draw engine and the same switches
  *                        (wrapper_multidraw.c): one native draw per entry, in
- *                        order. Only when the driver does not have the
- *                        extension; DrawIndex reads 0 there.
- *   multiViewport        not emulated; native driver support is required.
+ *                        order. Only when the driver does not have it: the
+ *                        extension, its multiDraw feature AND a
+ *                        maxMultiDrawCount above 1. DrawIndex reads 0 there.
+ *   multiViewport        a driver has it when it reports the feature AND a
+ *                        maxViewports above 1; otherwise the application is
+ *                        offered it with maxViewports raised, and the draws
+ *                        use viewport 0 / scissor 0 (viewport and scissor
+ *                        counts are cut to 1 in pipelines and in the
+ *                        vkCmdSetViewport / Scissor calls). A shader that
+ *                        writes ViewportIndex > 0 still lands in viewport 0.
+ *                        VK_KHR_multiview (view masks) is a different thing
+ *                        and is never touched: the driver's own.
+ *   textureCompressionBC the wrapper's answer, not the driver's
+ *                        (WRAPPER_CONFIG_TEXTURE_COMPRESSION_BC_REPORT): the
+ *                        feature is reported and kept as the application asked
+ *                        for it; there is no BC decoder behind it, so the BC
+ *                        formats stay as the driver reports them.
  *   depthClamp           only when the driver lacks it: depthClampEnable
  *                        becomes depthClipEnable = false (VK_EXT_depth_clip_enable).
  *   VK_EXT_shader_viewport_index_layer
@@ -66,6 +82,10 @@
 #include <stdlib.h>
 #include <string.h>
 
+#if WRAPPER_CONFIG_MULTIVIEWPORT_ADVERTISED_MAX < 16
+#error "WRAPPER_CONFIG_MULTIVIEWPORT_ADVERTISED_MAX must be at least 16 (the Vulkan minimum when multiViewport is supported)"
+#endif
+
 /* ------------------------------------------------------------------ plan */
 
 static const char *
@@ -74,30 +94,101 @@ state_str(bool native, bool emulated)
    return native ? "native" : (emulated ? "emulated" : "off");
 }
 
-/* Which features the application will see, and how each one is backed. One
- * line, once per physical device. */
-static void
-log_feature_plan(const struct vk_features *base, const struct vk_device_extension_table *ext,
-                 const struct vk_features *sup, const struct vk_device_extension_table *sup_ext,
-                 const struct wrapper_emu *emu)
+/* What the driver really offers, judged by its numbers and not by the feature
+ * bit alone. A feature that comes with "one draw per call" or "one viewport"
+ * buys the application nothing, so it does not count as native. */
+struct emu_native {
+   bool multi_draw_indirect;   /* feature && maxDrawIndirectCount > 1                  */
+   bool multi_draw;            /* extension && feature && maxMultiDrawCount > 1        */
+   bool multi_viewport;        /* feature && maxViewports > 1                          */
+};
+
+static const char *
+bc_state_str(const struct vk_features *base, const struct vk_features *sup)
 {
+   return base->textureCompressionBC ? "native" :
+          sup->textureCompressionBC ? "reported by the wrapper, no decoder" : "off";
+}
+
+/* Which features the application will see, and how each one is backed. One
+ * line, once per physical device; every number is the driver's and, after the
+ * arrow, the one the application is shown. */
+static void
+log_feature_plan(const struct wrapper_physical_device *pdevice, const struct emu_native *nat)
+{
+   const struct vk_features *base = &pdevice->base_supported_features;
+   const struct vk_device_extension_table *ext = &pdevice->base_supported_extensions;
+   const struct vk_features *sup = &pdevice->vk.supported_features;
+   const struct vk_device_extension_table *sup_ext = &pdevice->vk.supported_extensions;
+   const struct wrapper_emu *emu = &pdevice->emu;
+   const VkPhysicalDeviceLimits *drv = &pdevice->properties2.properties.limits;
+   VkPhysicalDeviceLimits seen = *drv;
+
+   wrapper_emu_patch_limits(pdevice, &seen);
+
    WRAPPER_LOG(info,
       "Features: clip=%d(%s) cull=%d(%s) depthClamp=%d(%s) depthBiasClamp=%d(%s) "
-      "fillModeNonSolid=%d(%s) multiViewport=%d(%s) viewportIndexExt=%d(%s) "
-      "multiDrawIndirect=%d(%s) multiDraw=%d(%s) | geometry=%d tessellation=%d "
-      "drawIndirectFirstInstance=%d imageGatherExtended=%d",
+      "fillModeNonSolid=%d(%s) viewportIndexExt=%d(%s) | "
+      "multiViewport=%d(%s, maxViewports %u -> %u) "
+      "multiDrawIndirect=%d(%s, maxDrawIndirectCount %u -> %u) "
+      "multiDraw=%d(%s, maxMultiDrawCount %u -> %u) "
+      "textureCompressionBC=%d(%s) | geometry=%d tessellation=%d "
+      "shaderInt64=%d shaderFloat64=%d drawIndirectFirstInstance=%d imageGatherExtended=%d",
       sup->shaderClipDistance, state_str(base->shaderClipDistance, emu->clip_distance),
       sup->shaderCullDistance, state_str(base->shaderCullDistance, emu->cull_distance),
       sup->depthClamp, state_str(base->depthClamp, emu->depth_clamp),
       sup->depthBiasClamp, state_str(base->depthBiasClamp, false),
       sup->fillModeNonSolid, state_str(base->fillModeNonSolid, emu->fill_mode),
-      sup->multiViewport, state_str(base->multiViewport, emu->multi_viewport),
       sup_ext->EXT_shader_viewport_index_layer,
       state_str(ext->EXT_shader_viewport_index_layer, emu->viewport_index_layer),
-      sup->multiDrawIndirect, state_str(base->multiDrawIndirect, emu->multi_draw_indirect),
-      sup->multiDraw, state_str(ext->EXT_multi_draw, emu->multi_draw_ext),
+      sup->multiViewport, state_str(nat->multi_viewport, emu->multi_viewport),
+      drv->maxViewports, seen.maxViewports,
+      sup->multiDrawIndirect, state_str(nat->multi_draw_indirect, emu->multi_draw_indirect),
+      drv->maxDrawIndirectCount, seen.maxDrawIndirectCount,
+      sup->multiDraw, state_str(nat->multi_draw, emu->multi_draw_ext),
+      pdevice->native_max_multi_draw_count,
+      emu->multi_draw_ext ? WRAPPER_CONFIG_MULTIDRAW_ADVERTISED_MAX_COUNT
+                          : pdevice->native_max_multi_draw_count,
+      sup->textureCompressionBC, bc_state_str(base, sup),
       sup->geometryShader, sup->tessellationShader,
+      sup->shaderInt64, sup->shaderFloat64,
       sup->drawIndirectFirstInstance, sup->shaderImageGatherExtended);
+
+   /* A feature bit the driver reports that is not worth anything: say so, this
+    * is the line that explains "the driver has it, why is the engine on". */
+   if (base->multiDrawIndirect && !nat->multi_draw_indirect)
+      WRAPPER_LOG(info, "multiDrawIndirect: the driver reports the feature but "
+                        "maxDrawIndirectCount is %u, one draw per call: not used as native",
+                  drv->maxDrawIndirectCount);
+   if (ext->EXT_multi_draw && !nat->multi_draw)
+      WRAPPER_LOG(info, "VK_EXT_multi_draw: the driver has the extension but "
+                        "multiDraw=%d maxMultiDrawCount=%u: not used as native",
+                  base->multiDraw, pdevice->native_max_multi_draw_count);
+   if (base->multiViewport && !nat->multi_viewport)
+      WRAPPER_LOG(info, "multiViewport: the driver reports the feature but "
+                        "maxViewports is %u: not used as native", drv->maxViewports);
+   if (sup->textureCompressionBC && !base->textureCompressionBC)
+      WRAPPER_LOG(info, "textureCompressionBC: reported true by the wrapper (the driver says "
+                        "false). There is no BC decoder in this build: the BC formats stay "
+                        "unsupported, as the driver reports them");
+}
+
+/* Is the emulated multiViewport offered to this application? Policy only:
+ * WRAPPER_CONFIG_MULTIVIEWPORT_EMULATION / _D3D_ONLY. */
+static bool
+multi_viewport_wanted(const struct wrapper_physical_device *pdevice)
+{
+#if !WRAPPER_CONFIG_MULTIVIEWPORT_EMULATION
+   (void)pdevice;
+   return false;
+#elif WRAPPER_CONFIG_MULTIVIEWPORT_D3D_ONLY
+   const char *eng = pdevice->instance->vk.app_info.engine_name;
+
+   return eng && (strstr(eng, "DXVK") || strstr(eng, "vkd3d"));
+#else
+   (void)pdevice;
+   return true;
+#endif
 }
 
 void
@@ -105,6 +196,7 @@ wrapper_emu_init_physical(struct wrapper_physical_device *pdevice)
 {
    const struct vk_features *base = &pdevice->base_supported_features;
    const struct vk_device_extension_table *ext = &pdevice->base_supported_extensions;
+   const VkPhysicalDeviceLimits *drv = &pdevice->properties2.properties.limits;
    struct vk_features *sup = &pdevice->vk.supported_features;
    struct wrapper_emu *emu = &pdevice->emu;
    const char *env = getenv("WRAPPER_FEATURE_EMULATION");
@@ -112,6 +204,15 @@ wrapper_emu_init_physical(struct wrapper_physical_device *pdevice)
    if (!api)
       api = VK_API_VERSION_1_0;
    api = MIN2(api, pdevice->properties2.properties.apiVersion);
+
+   /* Asked first: what does the driver really have? A feature bit alone is not
+    * enough, the limit that gives it a meaning has to be above 1 as well. */
+   const struct emu_native nat = {
+      .multi_draw_indirect = base->multiDrawIndirect && drv->maxDrawIndirectCount > 1,
+      .multi_draw = ext->EXT_multi_draw && base->multiDraw &&
+                    pdevice->native_max_multi_draw_count > 1,
+      .multi_viewport = base->multiViewport && drv->maxViewports > 1,
+   };
 
    memset(emu, 0, sizeof(*emu));
 
@@ -139,21 +240,39 @@ wrapper_emu_init_physical(struct wrapper_physical_device *pdevice)
          sup->depthClamp = true;
       }
 
-      /* multiDrawIndirect: the driver does not have it and the multi-draw engine
-       * stands in for it (one native draw per entry). Whether it is offered is
-       * policy: WRAPPER_CONFIG_MULTI_DRAW_INDIRECT_EMULATION and
+      /* multiDrawIndirect: the driver does not have it (feature off, or a
+       * maxDrawIndirectCount of 1) and the multi-draw engine stands in for it
+       * (one native draw per entry). Whether it is offered is policy:
+       * WRAPPER_CONFIG_MULTI_DRAW_INDIRECT_EMULATION and
        * WRAPPER_CONFIG_MULTIDRAW_D3D_ONLY, see wrapper_multidraw_wanted(). */
-      if (!base->multiDrawIndirect && wrapper_multidraw_wanted(pdevice))
+      if (!nat.multi_draw_indirect && wrapper_multidraw_wanted(pdevice))
          emu->multi_draw_indirect = true;
 
-      /* VK_EXT_multi_draw: the driver does not have the extension and the same
-       * engine stands in for it (one native draw per entry), under the same
-       * policy as multiDrawIndirect: wrapper_multidraw_wanted(). */
-      if (!ext->EXT_multi_draw && wrapper_multidraw_wanted(pdevice)) {
+      /* VK_EXT_multi_draw: the driver does not have the extension, its
+       * feature, or a maxMultiDrawCount above 1, and the same engine stands in
+       * for it (one native draw per entry), under the same policy as
+       * multiDrawIndirect: wrapper_multidraw_wanted(). */
+      if (!nat.multi_draw && wrapper_multidraw_wanted(pdevice)) {
          emu->multi_draw_ext = true;
          pdevice->vk.supported_extensions.EXT_multi_draw = true;
          sup->multiDraw = true;
       }
+
+      /* multiViewport: the driver does not have it (feature off, or a
+       * maxViewports of 1). Offered with the Vulkan minimum of 16 viewports;
+       * the draws use viewport 0 (see rewrite_viewports and the
+       * vkCmdSetViewport / Scissor entry points below). */
+      if (!nat.multi_viewport && multi_viewport_wanted(pdevice)) {
+         emu->multi_viewport = true;
+         sup->multiViewport = true;
+      }
+
+      /* textureCompressionBC is the wrapper's answer, not the driver's. The
+       * application's request for it is kept (wrapper_device.c puts its value
+       * back after the driver was called). No decoder stands behind it. */
+#if WRAPPER_CONFIG_TEXTURE_COMPRESSION_BC_REPORT
+      sup->textureCompressionBC = true;
+#endif
 
       /* promoted to core in 1.2: same capability, spelled shaderOutput*  */
       if (!ext->EXT_shader_viewport_index_layer && api >= VK_API_VERSION_1_2 &&
@@ -164,12 +283,13 @@ wrapper_emu_init_physical(struct wrapper_physical_device *pdevice)
    }
 
    /* What the application is told is exactly what is backed: the driver, or the
-    * multi-draw engine. A bare "supported" flag left behind by a per-driver
-    * workaround would promise draws that nothing executes. */
+    * multi-draw engine / the viewport clamp. A bare "supported" flag left behind
+    * by a per-driver workaround would promise something nothing carries out. */
    sup->multiDrawIndirect = base->multiDrawIndirect || emu->multi_draw_indirect;
    sup->multiDraw = base->multiDraw || emu->multi_draw_ext;
+   sup->multiViewport = base->multiViewport || emu->multi_viewport;
 
-   log_feature_plan(base, ext, sup, &pdevice->vk.supported_extensions, emu);
+   log_feature_plan(pdevice, &nat);
 }
 
 void
@@ -193,6 +313,12 @@ wrapper_emu_patch_limits(const struct wrapper_physical_device *pdevice,
    if (emu->multi_draw_indirect)
       limits->maxDrawIndirectCount = MAX2(limits->maxDrawIndirectCount,
                                           WRAPPER_CONFIG_MULTIDRAW_ADVERTISED_MAX_COUNT);
+
+   /* multiViewport: the minimum that goes with the feature (a driver without it
+    * reports 1). Every viewport past the first is dropped before the driver. */
+   if (emu->multi_viewport)
+      limits->maxViewports = MAX2(limits->maxViewports,
+                                  WRAPPER_CONFIG_MULTIVIEWPORT_ADVERTISED_MAX);
 }
 
 /* ------------------------------------------------------- SPIR-V registry */
@@ -943,7 +1069,10 @@ wrapper_emu_rewrite_free(struct wrapper_device *device, struct wrapper_emu_rewri
 
 /* ------------------------------------------------- viewport / scissor cmds */
 
-/* Native multiViewport is passed through. No viewport emulation is advertised. */
+/* A driver with a real multiViewport (feature and maxViewports > 1) gets every
+ * viewport / scissor call untouched. Where the wrapper stands in for it
+ * (device->emu.multi_viewport) only viewport 0 / scissor 0 reaches the driver:
+ * a call that does not start at 0 is dropped, a longer array is cut to one entry. */
 VKAPI_ATTR void VKAPI_CALL
 wrapper_CmdSetViewport(VkCommandBuffer commandBuffer, uint32_t firstViewport,
                        uint32_t viewportCount, const VkViewport *pViewports)

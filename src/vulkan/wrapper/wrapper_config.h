@@ -26,6 +26,15 @@
  * Native first: a driver that has the feature or the extension is used as it
  * is; the engine only backs what the driver lacks.
  *
+ * "Has it" is decided from the driver's own numbers, not from the feature bit
+ * alone. A driver counts as having
+ *   multiDrawIndirect   only when it reports the feature AND its
+ *                       maxDrawIndirectCount is above 1;
+ *   VK_EXT_multi_draw   only when it has the extension, reports multiDraw AND
+ *                       its maxMultiDrawCount is above 1.
+ * A feature bit that comes with "one draw per call" buys nothing, so such a
+ * driver is treated as lacking it and the engine backs it (the log says so).
+ *
  * Plain compile-time switches: edit the number, rebuild. Nothing in this
  * section is read from the environment.
  * ---------------------------------------------------------------------- */
@@ -39,14 +48,17 @@
  *    forwarded untouched. */
 #define WRAPPER_CONFIG_MULTI_DRAW_INDIRECT_EMULATION 1
 
-/* Report the emulated feature and extension to Direct3D translation layers
- * (DXVK, vkd3d) only.
- * 1: other applications keep seeing "no multiDrawIndirect" and "no
- *    VK_EXT_multi_draw" and use their own single-draw path. The emulation
- *    cannot reproduce DrawIndex (gl_DrawID), which native Vulkan renderers do
- *    read.
- * 0: every application sees them. */
-#define WRAPPER_CONFIG_MULTIDRAW_D3D_ONLY 1
+/* Who is offered the emulated feature and extension.
+ * 0: every application (vulkaninfo, vkcube, native Vulkan games, DXVK, vkd3d)
+ *    sees multiDrawIndirect = true with maxDrawIndirectCount =
+ *    WRAPPER_CONFIG_MULTIDRAW_ADVERTISED_MAX_COUNT, and VK_EXT_multi_draw.
+ *    The engine cannot reproduce DrawIndex (gl_DrawID): a shader that reads it
+ *    gets 0 for every draw of an emulated multi-draw (the log names such a
+ *    shader once). Renderers that index per-draw data with gl_DrawID need 1.
+ * 1: only Direct3D translation layers (DXVK, vkd3d) are offered them; other
+ *    applications keep seeing "no multiDrawIndirect" and use their own
+ *    single-draw path. */
+#define WRAPPER_CONFIG_MULTIDRAW_D3D_ONLY 0
 
 /* Check every multi-draw command before it reaches the driver and drop the
  * draws that could not be read safely:
@@ -78,6 +90,54 @@
  * (the rest is dropped and logged). Must not be lower than the advertised
  * maximum. */
 #define WRAPPER_CONFIG_MULTIDRAW_MAX_SUBDRAWS (1u << 20)
+
+/* ------------------------------------------------------------------------
+ * Multiple viewports (wrapper_emu.c)
+ *
+ * Native first, judged by the driver's numbers: a driver counts as having
+ * multiViewport only when it reports the feature AND maxViewports is above 1.
+ * Vulkan 1.1 multiview (VK_KHR_multiview, view masks) is a different thing and
+ * is always the driver's own: nothing here touches it.
+ *
+ * Plain compile-time switches: edit the number, rebuild.
+ * ---------------------------------------------------------------------- */
+
+/* The driver has no usable multiViewport (feature off, or maxViewports of 1).
+ * 1: the wrapper reports multiViewport = true with
+ *    maxViewports = WRAPPER_CONFIG_MULTIVIEWPORT_ADVERTISED_MAX and backs it
+ *    by passing viewport 0 / scissor 0 to the driver: an application that
+ *    sets up several viewports starts and renders with the first one, the
+ *    others are dropped. What is NOT reproduced: a shader that writes
+ *    ViewportIndex > 0 still lands in viewport 0.
+ * 0: the driver's answer is reported unchanged. */
+#define WRAPPER_CONFIG_MULTIVIEWPORT_EMULATION 1
+
+/* 0: every application is offered the emulated multiViewport.
+ * 1: only Direct3D translation layers (DXVK, vkd3d). */
+#define WRAPPER_CONFIG_MULTIVIEWPORT_D3D_ONLY 0
+
+/* maxViewports reported while emulating. 16 is the Vulkan minimum of a driver
+ * that has the feature; it cannot be set lower. */
+#define WRAPPER_CONFIG_MULTIVIEWPORT_ADVERTISED_MAX 16u
+
+/* ------------------------------------------------------------------------
+ * textureCompressionBC
+ *
+ * Plain compile-time switch: edit the number, rebuild.
+ * ---------------------------------------------------------------------- */
+
+/* Who decides what textureCompressionBC reads.
+ * 1: the wrapper, not the driver: every application sees
+ *    textureCompressionBC = true, may enable it, and finds the value it
+ *    enabled still set in its own structure after vkCreateDevice (the wrapper
+ *    removes it from the call to the driver only, and puts the application's
+ *    value back afterwards).
+ *    THIS BUILD HAS NO BC DECODER. The BC image formats stay as the driver
+ *    reports them (unsupported on Mali): vkGetPhysicalDeviceFormatProperties
+ *    still says so, and a BC texture the application creates anyway is refused
+ *    by the driver. The log says so once per device.
+ * 0: the driver's own answer. */
+#define WRAPPER_CONFIG_TEXTURE_COMPRESSION_BC_REPORT 1
 
 /* ------------------------------------------------------------------------
  * Which GPUs the wrapper runs on
@@ -151,10 +211,44 @@
  * 0: those types stay on the uncached heap (always correct). */
 #define WRAPPER_CONFIG_DMABUF_CACHED_HEAP_FOR_COHERENT 0
 
+/* Offer the application a device-local-only memory type next to the driver's
+ * host-visible one.
+ *
+ * On Mali the driver's first memory type is DEVICE_LOCAL | HOST_VISIBLE |
+ * HOST_COHERENT (one unified memory).  An application that asks for plain
+ * DEVICE_LOCAL memory (DXVK and vkd3d do for every texture, render target and
+ * static buffer) gets exactly that type, so each of those allocations used to
+ * go the dma-buf way (heap allocation + import into the driver, from a few to
+ * hundreds of milliseconds each, and the driver loses its dedicated-allocation
+ * hint) although nothing would ever map them.
+ * 1: that type is shown twice: first DEVICE_LOCAL only (the driver allocates it
+ *    itself, at full speed), then with its real properties (the dma-buf one,
+ *    for memory the application maps).  Later types move up by one index.
+ *    Only where the wrapper backs host-visible memory at all (it provides
+ *    VK_EXT_map_memory_placed).
+ * 0: the application sees the driver's memory types unchanged. */
+#define WRAPPER_CONFIG_MEMORY_SPLIT_DEVICE_LOCAL 1
+
 /* Log lines (level "info"): slow allocations, and a summary of allocation /
  * mapping / cache-maintenance counters and the time spent when the device is
  * destroyed. */
 #define WRAPPER_CONFIG_MEMORY_DIAG_LOG 1
+
+/* ------------------------------------------------------------------------
+ * Frame timing in the log
+ * ---------------------------------------------------------------------- */
+
+/* 1: with WRAPPER_LOG_LEVEL containing "info", one line per second says how
+ *    many frames were presented and how long the calls an application waits in
+ *    took, on average and at most: vkQueuePresentKHR, vkAcquireNextImageKHR,
+ *    vkQueueSubmit / vkQueueSubmit2 and vkWaitForFences. It names the call that
+ *    eats the frame time: a slow present is a copy through the CPU, a slow
+ *    acquire is the display or the compositor, a slow submit is the driver, a
+ *    slow fence wait is the GPU. Cost with logging off: one test of the log
+ *    mask (an atomic load) per call, on calls that happen once per frame or
+ *    per submit, never per draw.
+ * 0: not built; present and acquire are then Mesa's own entry points, untouched. */
+#define WRAPPER_CONFIG_FRAME_STATS_LOG 1
 
 /* An allocation or import that takes longer than this many microseconds is
  * logged (when the diagnostics above are on). */

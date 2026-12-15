@@ -469,7 +469,7 @@ mem_log_summary(struct wrapper_device *device)
 
    if (!WRAPPER_CONFIG_MEMORY_DIAG_LOG)
       return;
-   if (!s->allocs && !s->passthrough && !s->fallbacks && !s->maps)
+   if (!s->allocs && !s->passthrough && !s->fallbacks && !s->maps && !s->gpu_only)
       return;
 
    WRAPPER_LOG(info,
@@ -479,9 +479,12 @@ mem_log_summary(struct wrapper_device *device)
       (unsigned long long)(s->peak_bytes >> 20), (unsigned long long)s->frees,
       (unsigned long long)s->passthrough, (unsigned long long)s->fallbacks);
    WRAPPER_LOG(info,
-      "memory: allocate+import %llu us in total, slowest %llu us, %llu above %u us",
-      (unsigned long long)s->alloc_us, (unsigned long long)s->slowest_us,
-      (unsigned long long)s->slow_allocs, (unsigned)WRAPPER_CONFIG_MEMORY_SLOW_ALLOC_US);
+      "memory: allocate+import %llu us in total (dma-heap %llu us, driver import %llu us), "
+      "slowest %llu us, %llu above %u us; %llu device-local-only allocations went straight to the driver",
+      (unsigned long long)s->alloc_us, (unsigned long long)s->heap_us,
+      (unsigned long long)s->import_us, (unsigned long long)s->slowest_us,
+      (unsigned long long)s->slow_allocs, (unsigned)WRAPPER_CONFIG_MEMORY_SLOW_ALLOC_US,
+      (unsigned long long)s->gpu_only);
    WRAPPER_LOG(info,
       "memory: maps %llu (%llu reused a kept mapping), unmaps %llu, "
       "flushes %llu (%llu KiB), invalidates %llu (%llu KiB), table lookups %llu",
@@ -642,6 +645,138 @@ mem_pick_import_type(const struct wrapper_physical_device *pdev, uint32_t allowe
    return best;
 }
 
+/* ------------------------------------------- memory types the application sees */
+
+/* Mali has one memory, and the driver's first type is DEVICE_LOCAL |
+ * HOST_VISIBLE | HOST_COHERENT.  Whoever asks for plain DEVICE_LOCAL memory (a
+ * texture, a render target, a static buffer: DXVK, vkd3d and most engines do)
+ * is handed that type, which the wrapper then has to back with a dma-buf
+ * because it is host-visible -- a heap allocation plus an import into the
+ * driver for every single image, each from a few to several hundred
+ * milliseconds, and without the dedicated-allocation hint the driver uses to
+ * place render targets.  Nothing ever maps those allocations.
+ *
+ * So the application is shown that type twice, in the order Vulkan requires
+ * (a type whose properties are a subset of another's comes first):
+ *
+ *    driver type S             app type S      DEVICE_LOCAL            driver allocates
+ *                              app type S + 1  DEVICE_LOCAL | HOST_VISIBLE | HOST_COHERENT
+ *                                                                      dma-buf (this file)
+ *    driver type S + 1 ...     app type S + 2 ...
+ *
+ * An application that wants to map memory asks for HOST_VISIBLE and finds the
+ * second one; everything else finds the first.  The driver only ever sees its
+ * own type indices: wrapper_AllocateMemory() maps back, and memoryTypeBits
+ * the driver reports are mapped forward by wrapper_memory_bits_to_app(). */
+
+/* The type that can be split: the first device-local type, and only if it is
+ * exactly DEVICE_LOCAL | HOST_VISIBLE | HOST_COHERENT.  Anything else (a
+ * different device-local type in front, a cached type first, no free slot for
+ * the twin) is left alone, so the order the driver chose is never disturbed. */
+static bool
+mem_split_candidate(const VkPhysicalDeviceMemoryProperties *p, uint32_t *src)
+{
+   const VkMemoryPropertyFlags want = VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT |
+                                      VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT |
+                                      VK_MEMORY_PROPERTY_HOST_COHERENT_BIT;
+
+   if (p->memoryTypeCount == 0 || p->memoryTypeCount >= VK_MAX_MEMORY_TYPES)
+      return false;
+
+   for (uint32_t i = 0; i < p->memoryTypeCount; i++) {
+      const VkMemoryPropertyFlags f = p->memoryTypes[i].propertyFlags;
+
+      if (f == want) {
+         *src = i;
+         return true;
+      }
+      if (f & VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT)
+         return false;
+   }
+   return false;
+}
+
+void
+wrapper_memory_plan_split(struct wrapper_physical_device *pdevice)
+{
+   VkPhysicalDeviceMemoryProperties p;
+   uint32_t src = 0;
+
+   pdevice->mem_split = false;
+   pdevice->mem_split_src = 0;
+
+   /* Without dma-buf backing nothing is wrapped and there is nothing to avoid. */
+   if (!WRAPPER_CONFIG_MEMORY_SPLIT_DEVICE_LOCAL || !pdevice->emulate_map_placed)
+      return;
+
+   memset(&p, 0, sizeof(p));
+   pdevice->dispatch_table.GetPhysicalDeviceMemoryProperties(pdevice->dispatch_handle, &p);
+   if (!mem_split_candidate(&p, &src))
+      return;
+
+   pdevice->mem_split = true;
+   pdevice->mem_split_src = src;
+   WRAPPER_LOG(info, "Memory types: driver type %u is offered as DEVICE_LOCAL only (driver "
+                     "allocates it) plus a host-visible twin (type %u, dma-buf); the driver has %u "
+                     "types, the application sees %u",
+               src, src + 1, p.memoryTypeCount, p.memoryTypeCount + 1);
+}
+
+void
+wrapper_memory_app_properties(const struct wrapper_physical_device *pdevice,
+                              VkPhysicalDeviceMemoryProperties *props)
+{
+   const uint32_t src = pdevice->mem_split_src;
+
+   if (!pdevice->mem_split || src >= props->memoryTypeCount ||
+       props->memoryTypeCount >= VK_MAX_MEMORY_TYPES)
+      return;
+
+   for (uint32_t i = props->memoryTypeCount; i > src + 1; i--)
+      props->memoryTypes[i] = props->memoryTypes[i - 1];
+
+   props->memoryTypes[src + 1] = props->memoryTypes[src];          /* the twin: as the driver said */
+   props->memoryTypes[src].propertyFlags = VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT;
+   props->memoryTypeCount++;
+}
+
+uint32_t
+wrapper_memory_bits_to_app(const struct wrapper_physical_device *pdevice, uint32_t driver_bits)
+{
+   const uint32_t src = pdevice->mem_split_src;
+   uint32_t low, high;
+
+   if (!pdevice->mem_split || src >= VK_MAX_MEMORY_TYPES - 1)
+      return driver_bits;
+
+   low = driver_bits & ((1u << src) - 1u);                 /* types in front of the split one */
+   high = driver_bits >> (src + 1);                        /* types behind it */
+   return low | ((driver_bits & (1u << src)) ? (3u << src) : 0u) | (high << (src + 2));
+}
+
+/* The driver's type for one the application named. *gpu_only is set for the
+ * device-local-only half of the split type. An index the application could not
+ * have been given stays out of the driver's range, and the driver refuses it. */
+static uint32_t
+mem_type_to_native(const struct wrapper_physical_device *pdevice, uint32_t app_index,
+                   bool *gpu_only)
+{
+   const uint32_t src = pdevice->mem_split_src;
+
+   *gpu_only = false;
+   if (!pdevice->mem_split)
+      return app_index;
+   if (app_index == src) {
+      *gpu_only = true;
+      return src;
+   }
+   if (app_index == src + 1)
+      return src;                                          /* the twin */
+   if (app_index > src + 1)
+      return app_index - 1;
+   return app_index;
+}
+
 struct mem_request {
    int slot;                                       /* heap */
    bool maintain;                                  /* flush / invalidate need CPU cache work */
@@ -755,29 +890,38 @@ mem_allocate_dmabuf(struct wrapper_device *device, const VkMemoryAllocateInfo *p
    VkDeviceMemory handle = VK_NULL_HANDLE;
    const uint64_t t0 = mem_now_us();
    const size_t len = mem_align_up((size_t)pAllocateInfo->allocationSize, mem_page_size());
+   uint64_t t_heap, t_import;
    VkResult result;
-   uint32_t type;
+   uint32_t type, type_bits;
    int fd, import_fd;
 
    *fallback = true;
 
    fd = mem_heap_alloc(pdev, rq->slot, len);
+   t_heap = mem_now_us();
    if (fd < 0) {
       mem_note_alloc_failure("dma-buf heap allocation", errno);
       return VK_ERROR_OUT_OF_DEVICE_MEMORY;
    }
 
-   result = device->dispatch_table.GetMemoryFdPropertiesKHR(
-      device->dispatch_handle, VK_EXTERNAL_MEMORY_HANDLE_TYPE_DMA_BUF_BIT_EXT, fd, &fd_props);
-   if (result != VK_SUCCESS || !fd_props.memoryTypeBits) {
-      mem_note_alloc_failure("vkGetMemoryFdPropertiesKHR", (int)result);
-      close(fd);
-      return result != VK_SUCCESS ? result : VK_ERROR_INVALID_EXTERNAL_HANDLE;
+   /* What the driver accepts a dma-buf of this heap as does not depend on the
+    * buffer: asked once per device and heap, not once per allocation. */
+   type_bits = __atomic_load_n(&device->dmabuf_type_bits[rq->slot], __ATOMIC_RELAXED);
+   if (!type_bits) {
+      result = device->dispatch_table.GetMemoryFdPropertiesKHR(
+         device->dispatch_handle, VK_EXTERNAL_MEMORY_HANDLE_TYPE_DMA_BUF_BIT_EXT, fd, &fd_props);
+      if (result != VK_SUCCESS || !fd_props.memoryTypeBits) {
+         mem_note_alloc_failure("vkGetMemoryFdPropertiesKHR", (int)result);
+         close(fd);
+         return result != VK_SUCCESS ? result : VK_ERROR_INVALID_EXTERNAL_HANDLE;
+      }
+      type_bits = fd_props.memoryTypeBits;
+      __atomic_store_n(&device->dmabuf_type_bits[rq->slot], type_bits, __ATOMIC_RELAXED);
    }
 
-   type = mem_pick_import_type(pdev, fd_props.memoryTypeBits, pAllocateInfo->memoryTypeIndex);
+   type = mem_pick_import_type(pdev, type_bits, pAllocateInfo->memoryTypeIndex);
    if (type == UINT32_MAX) {
-      mem_note_alloc_failure("no memory type accepts the dma-buf", (int)fd_props.memoryTypeBits);
+      mem_note_alloc_failure("no memory type accepts the dma-buf", (int)type_bits);
       close(fd);
       return VK_ERROR_INVALID_EXTERNAL_HANDLE;
    }
@@ -820,6 +964,7 @@ mem_allocate_dmabuf(struct wrapper_device *device, const VkMemoryAllocateInfo *p
 
    result = device->dispatch_table.AllocateMemory(device->dispatch_handle, &allocate_info,
                                                   pAllocator, &handle);
+   t_import = mem_now_us();
 
    /* the chain belongs to the application: back as it was */
    if (relink_prev)
@@ -862,12 +1007,17 @@ mem_allocate_dmabuf(struct wrapper_device *device, const VkMemoryAllocateInfo *p
       MEM_STAT_ADD(device, allocs, 1);
       MEM_STAT_ADD(device, alloc_bytes, mem->alloc_size);
       MEM_STAT_ADD(device, alloc_us, dt);
+      MEM_STAT_ADD(device, heap_us, t_heap - t0);
+      MEM_STAT_ADD(device, import_us, t_import - t_heap);
       MEM_STAT_MAX(device, slowest_us, dt);
       if (dt > WRAPPER_CONFIG_MEMORY_SLOW_ALLOC_US) {
          MEM_STAT_ADD(device, slow_allocs, 1);
+         /* where the time went: the kernel's dma-heap, or the driver's import */
          if (WRAPPER_CONFIG_MEMORY_DIAG_LOG)
-            WRAPPER_LOG(info, "memory: %zu KiB allocation took %llu us (%s heap, type %u -> %u)",
-                        (size_t)(pAllocateInfo->allocationSize >> 10), (unsigned long long)dt,
+            WRAPPER_LOG(info, "memory: %zu B allocation took %llu us (dma-heap %llu us, "
+                              "driver import %llu us; %s heap, type %u -> %u)",
+                        (size_t)pAllocateInfo->allocationSize, (unsigned long long)dt,
+                        (unsigned long long)(t_heap - t0), (unsigned long long)(t_import - t_heap),
                         mem->cached ? "cached" : "uncached", pAllocateInfo->memoryTypeIndex, type);
       }
    }
@@ -884,9 +1034,29 @@ wrapper_AllocateMemory(VkDevice _device,
                        VkDeviceMemory *pMemory)
 {
    VK_FROM_HANDLE(wrapper_device, device, _device);
+   const struct wrapper_physical_device *pdev = device->physical;
+   VkMemoryAllocateInfo driver_info;
+   bool gpu_only = false;
    struct mem_request rq;
    bool fallback = false;
    VkResult result;
+
+   /* From here on the type index is the driver's own. */
+   if (pdev->mem_split) {
+      driver_info = *pAllocateInfo;
+      driver_info.memoryTypeIndex =
+         mem_type_to_native(pdev, pAllocateInfo->memoryTypeIndex, &gpu_only);
+      pAllocateInfo = &driver_info;
+   }
+
+   /* The device-local-only type: nobody maps it, the driver allocates it as it
+    * always did. This is the common case (images, render targets, static
+    * buffers) and costs one table read. */
+   if (gpu_only) {
+      MEM_STAT_ADD(device, gpu_only, 1);
+      return device->dispatch_table.AllocateMemory(device->dispatch_handle, pAllocateInfo,
+                                                   pAllocator, pMemory);
+   }
 
    if (!mem_wanted(device, pAllocateInfo, &rq)) {
       if (rq.host_visible)

@@ -4046,7 +4046,22 @@ wrapper_frame_stat(struct wrapper_frame_stats *s, enum wrapper_frame_call kind,
 }
 
 #endif /* WRAPPER_CONFIG_FRAME_STATS_LOG */
+extern VkResult wsi_QueuePresentKHR(
+    VkQueue queue,
+    const VkPresentInfoKHR *pPresentInfo);
 
+extern VkResult wsi_AcquireNextImageKHR(
+    VkDevice device,
+    VkSwapchainKHR swapchain,
+    uint64_t timeout,
+    VkSemaphore semaphore,
+    VkFence fence,
+    uint32_t *pImageIndex);
+
+extern VkResult wsi_AcquireNextImage2KHR(
+    VkDevice device,
+    const VkAcquireNextImageInfoKHR *pAcquireInfo,
+    uint32_t *pImageIndex);
 #if WRAPPER_CONFIG_FRAME_STATS_LOG
 
 /* Presenting and acquiring are Mesa's WSI (wsi_QueuePresentKHR and the

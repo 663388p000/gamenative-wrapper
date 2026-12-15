@@ -468,6 +468,8 @@ VkResult enumerate_physical_device(struct vk_instance *_instance)
       const bool dmabuf_memory = wrapper_memory_init_physical(pdevice);
 
       wrapper_plan_map_memory(pdevice, dmabuf_memory, wrapper_disable_placed != 0);
+      /* decided before anything (WSI included) asks for the memory types */
+      wrapper_memory_plan_split(pdevice);
       /* Hidden capabilities cannot be inferred from a vendor ID, and exposing
        * a new extension can change client feature selection. Keep this generic
        * emulation opt-in and activate it only when the base driver lacks the
@@ -1096,6 +1098,7 @@ wrapper_GetPhysicalDeviceMemoryProperties(VkPhysicalDevice physicalDevice,
    
    pdevice->dispatch_table.GetPhysicalDeviceMemoryProperties(
       pdevice->dispatch_handle, pMemoryProperties);
+   wrapper_memory_app_properties(pdevice, pMemoryProperties);
 
    if (wrapper_vmem_max_size == -1)
       wrapper_vmem_max_size = getenv("WRAPPER_VMEM_MAX_SIZE") ? atoi(getenv("WRAPPER_VMEM_MAX_SIZE")) : 0;
@@ -1114,6 +1117,7 @@ wrapper_GetPhysicalDeviceMemoryProperties2(VkPhysicalDevice physicalDevice,
 
    pdevice->dispatch_table.GetPhysicalDeviceMemoryProperties2(
       pdevice->dispatch_handle, pMemoryProperties);
+   wrapper_memory_app_properties(pdevice, &pMemoryProperties->memoryProperties);
 
    if (wrapper_vmem_max_size == -1)
       wrapper_vmem_max_size = getenv("WRAPPER_VMEM_MAX_SIZE") ? atoi(getenv("WRAPPER_VMEM_MAX_SIZE")) : 0;

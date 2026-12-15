@@ -2,6 +2,7 @@
 #include <stdarg.h>
 #include <unistd.h>
 #include <fcntl.h>
+#include <time.h>
 
 #include "wrapper_private.h"
 #include "wrapper_config.h"
@@ -1303,9 +1304,12 @@ wrapper_emit_diag(struct wrapper_physical_device *pdev,
    D("  extendedDynamicState       : %d\n", pdev->base_supported_features.extendedDynamicState);
    D("  extendedDynamicState2      : %d\n", pdev->base_supported_features.extendedDynamicState2);
    D("  dualSrcBlend               : %d\n", pdev->base_supported_features.dualSrcBlend);
-   D("  multiDrawIndirect          : %d\n", pdev->base_supported_features.multiDrawIndirect);
-   D("  multiDraw (EXT_multi_draw) : %d (extension %d)\n", pdev->base_supported_features.multiDraw,
-     pdev->base_supported_extensions.EXT_multi_draw);
+   D("  multiDrawIndirect          : %d (maxDrawIndirectCount %u)\n",
+     pdev->base_supported_features.multiDrawIndirect,
+     pdev->properties2.properties.limits.maxDrawIndirectCount);
+   D("  multiDraw (EXT_multi_draw) : %d (extension %d, maxMultiDrawCount %u)\n",
+     pdev->base_supported_features.multiDraw, pdev->base_supported_extensions.EXT_multi_draw,
+     pdev->native_max_multi_draw_count);
    D("  geometry / tessellation    : %d / %d\n", pdev->base_supported_features.geometryShader,
      pdev->base_supported_features.tessellationShader);
    D("  shaderInt64 / shaderFloat64: %d / %d\n", pdev->base_supported_features.shaderInt64,
@@ -1317,7 +1321,10 @@ wrapper_emit_diag(struct wrapper_physical_device *pdev,
    D("  fillModeNonSolid / depthClamp / clip / cull distance: %d / %d / %d / %d\n",
      pdev->base_supported_features.fillModeNonSolid, pdev->base_supported_features.depthClamp,
      pdev->base_supported_features.shaderClipDistance, pdev->base_supported_features.shaderCullDistance);
-   D("  multiViewport              : %d\n", pdev->base_supported_features.multiViewport);
+   D("  multiViewport              : %d (maxViewports %u)\n",
+     pdev->base_supported_features.multiViewport,
+     pdev->properties2.properties.limits.maxViewports);
+   D("  multiview (VK_KHR_multiview): native only, never emulated\n");
    D("  memoryMapPlaced / ext map_memory2 : %d / %d\n", pdev->base_supported_features.memoryMapPlaced,
      pdev->base_supported_extensions.KHR_map_memory2);
    D("  ext EXT_robustness2              : %d\n", pdev->base_supported_extensions.EXT_robustness2);
@@ -1347,6 +1354,7 @@ wrapper_emit_diag(struct wrapper_physical_device *pdev,
    DIAG_FAKED(dualSrcBlend);
    DIAG_FAKED(multiDrawIndirect);
    DIAG_FAKED(multiDraw);
+   DIAG_FAKED(multiViewport);
    DIAG_FAKED(fillModeNonSolid);
    DIAG_FAKED(shaderClipDistance);
    DIAG_FAKED(shaderCullDistance);
@@ -1387,6 +1395,62 @@ wrapper_emit_diag(struct wrapper_physical_device *pdev,
 #undef D
 }
 
+/* What the application asked for, as it wrote it.
+ *
+ * The wrapper masks what it asks the driver for (the driver refuses a feature
+ * it does not have) by editing the application's own structures in place: the
+ * VkPhysicalDeviceFeatures behind pEnabledFeatures, the one inside a
+ * VkPhysicalDeviceFeatures2, and the multiDraw bit of
+ * VkPhysicalDeviceMultiDrawFeaturesEXT. The application keeps those structures
+ * and reads them back after vkCreateDevice -- DXVK and vkd3d build their list of
+ * enabled features from the very object they handed over -- so what it finds
+ * there has to be what it asked for, not what the driver could be given.
+ * textureCompressionBC, multiViewport, multiDrawIndirect and the other features
+ * the wrapper reports without the driver having them used to come back as 0.
+ *
+ * wrapper_features_save() is called before the first edit,
+ * wrapper_features_restore() on every way out of wrapper_CreateDevice() once
+ * the last call into the driver is over (the retries use the masked values). */
+struct wrapper_saved_features {
+   VkPhysicalDeviceFeatures *core;                  /* pEnabledFeatures                    */
+   VkPhysicalDeviceFeatures *core2;                 /* VkPhysicalDeviceFeatures2::features */
+   VkPhysicalDeviceMultiDrawFeaturesEXT *multi_draw;
+   VkPhysicalDeviceFeatures core_value;
+   VkPhysicalDeviceFeatures core2_value;
+   VkBool32 multi_draw_value;
+};
+
+static void
+wrapper_features_save(struct wrapper_saved_features *saved,
+                      VkPhysicalDeviceFeatures *pdf, VkPhysicalDeviceFeatures2 *pdf2,
+                      VkPhysicalDeviceMultiDrawFeaturesEXT *multi_draw)
+{
+   memset(saved, 0, sizeof(*saved));
+   if (pdf) {
+      saved->core = pdf;
+      saved->core_value = *pdf;
+   }
+   if (pdf2) {
+      saved->core2 = &pdf2->features;
+      saved->core2_value = pdf2->features;
+   }
+   if (multi_draw) {
+      saved->multi_draw = multi_draw;
+      saved->multi_draw_value = multi_draw->multiDraw;
+   }
+}
+
+static void
+wrapper_features_restore(const struct wrapper_saved_features *saved)
+{
+   if (saved->core)
+      *saved->core = saved->core_value;
+   if (saved->core2)
+      *saved->core2 = saved->core2_value;
+   if (saved->multi_draw)
+      saved->multi_draw->multiDraw = saved->multi_draw_value;
+}
+
 VKAPI_ATTR VkResult VKAPI_CALL
 wrapper_CreateDevice(VkPhysicalDevice physicalDevice,
                      const VkDeviceCreateInfo* pCreateInfo,
@@ -1409,6 +1473,7 @@ wrapper_CreateDevice(VkPhysicalDevice physicalDevice,
    };
    bool used_fallback_create = false;
    VkPhysicalDeviceFeatures2 core_features_only;
+   struct wrapper_saved_features saved_features;
    VkPhysicalDeviceTimelineSemaphoreFeatures timeline_features;
    VkPhysicalDeviceFeatures gs_features;
    VkDeviceQueueCreateInfo *query_reset_queues = NULL;
@@ -1515,7 +1580,13 @@ wrapper_CreateDevice(VkPhysicalDevice physicalDevice,
    pdf = (void *)pCreateInfo->pEnabledFeatures;
    pdf2 = __vk_find_struct((void *)pCreateInfo->pNext,
             VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2);
-            
+
+   /* Everything below edits the application's structures; they are put back
+    * once the driver has been called (wrapper_features_restore). */
+   wrapper_features_save(&saved_features, pdf, pdf2,
+      __vk_find_struct((void *)pCreateInfo->pNext,
+                       VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MULTI_DRAW_FEATURES_EXT));
+
 #define DISABLE_FEATURE(f) \
 if (pdf && pdf->f) { \
    pdf->f &= physical_device->base_supported_features.f; \
@@ -1586,6 +1657,7 @@ if (pdf2 && pdf2->features.f) { \
                                                  &query_reset_queues,
                                                  &query_reset_priorities);
       if (result != VK_SUCCESS) {
+         wrapper_features_restore(&saved_features);
          wrapper_DestroyDevice(wrapper_device_to_handle(device), &device->vk.alloc);
          return vk_error(physical_device, result);
       }
@@ -1640,6 +1712,7 @@ if (pdf2 && pdf2->features.f) { \
       }
       
       if (result != VK_SUCCESS) {
+         wrapper_features_restore(&saved_features);
          free(query_reset_queues);
          free(query_reset_priorities);
          WRAPPER_LOG(error, "Failed driver createDevice, res %d", result);
@@ -1649,6 +1722,10 @@ if (pdf2 && pdf2->features.f) { \
          return vk_error(physical_device, result);
       }
    }
+
+   /* The last call into the driver is over: the application gets its own
+    * feature values back (see struct wrapper_saved_features). */
+   wrapper_features_restore(&saved_features);
 
    free(query_reset_queues);
    free(query_reset_priorities);
@@ -2108,6 +2185,12 @@ wrapper_CreateImage(VkDevice _device,
    return VK_SUCCESS;
 }
 
+/* ---- memory requirements and memory properties of external handles ----
+ *
+ * The driver's memoryTypeBits are shown in the application's numbering of the
+ * memory types (the split type, wrapper_device_memory.c). Everything else is the
+ * driver's answer. */
+
 static void
 wrapper_device_image_memory_requirements(struct wrapper_device *device,
       const VkDeviceImageMemoryRequirements *pInfo,
@@ -2115,6 +2198,8 @@ wrapper_device_image_memory_requirements(struct wrapper_device *device,
 {
    device->dispatch_table.GetDeviceImageMemoryRequirements(
       device->dispatch_handle, pInfo, pMemoryRequirements);
+   pMemoryRequirements->memoryRequirements.memoryTypeBits = wrapper_memory_bits_to_app(
+      device->physical, pMemoryRequirements->memoryRequirements.memoryTypeBits);
 }
 
 VKAPI_ATTR void VKAPI_CALL
@@ -2125,6 +2210,116 @@ wrapper_GetDeviceImageMemoryRequirements(VkDevice _device,
    VK_FROM_HANDLE(wrapper_device, device, _device);
    wrapper_device_image_memory_requirements(device, pInfo, pMemoryRequirements);
 }
+
+VKAPI_ATTR void VKAPI_CALL
+wrapper_GetDeviceBufferMemoryRequirements(VkDevice _device,
+      const VkDeviceBufferMemoryRequirements *pInfo,
+      VkMemoryRequirements2 *pMemoryRequirements)
+{
+   VK_FROM_HANDLE(wrapper_device, device, _device);
+
+   device->dispatch_table.GetDeviceBufferMemoryRequirements(
+      device->dispatch_handle, pInfo, pMemoryRequirements);
+   pMemoryRequirements->memoryRequirements.memoryTypeBits = wrapper_memory_bits_to_app(
+      device->physical, pMemoryRequirements->memoryRequirements.memoryTypeBits);
+}
+
+VKAPI_ATTR void VKAPI_CALL
+wrapper_GetBufferMemoryRequirements(VkDevice _device, VkBuffer buffer,
+      VkMemoryRequirements *pMemoryRequirements)
+{
+   VK_FROM_HANDLE(wrapper_device, device, _device);
+
+   device->dispatch_table.GetBufferMemoryRequirements(
+      device->dispatch_handle, buffer, pMemoryRequirements);
+   pMemoryRequirements->memoryTypeBits =
+      wrapper_memory_bits_to_app(device->physical, pMemoryRequirements->memoryTypeBits);
+}
+
+VKAPI_ATTR void VKAPI_CALL
+wrapper_GetBufferMemoryRequirements2(VkDevice _device,
+      const VkBufferMemoryRequirementsInfo2 *pInfo,
+      VkMemoryRequirements2 *pMemoryRequirements)
+{
+   VK_FROM_HANDLE(wrapper_device, device, _device);
+
+   device->dispatch_table.GetBufferMemoryRequirements2(
+      device->dispatch_handle, pInfo, pMemoryRequirements);
+   pMemoryRequirements->memoryRequirements.memoryTypeBits = wrapper_memory_bits_to_app(
+      device->physical, pMemoryRequirements->memoryRequirements.memoryTypeBits);
+}
+
+VKAPI_ATTR void VKAPI_CALL
+wrapper_GetImageMemoryRequirements(VkDevice _device, VkImage image,
+      VkMemoryRequirements *pMemoryRequirements)
+{
+   VK_FROM_HANDLE(wrapper_device, device, _device);
+
+   device->dispatch_table.GetImageMemoryRequirements(
+      device->dispatch_handle, image, pMemoryRequirements);
+   pMemoryRequirements->memoryTypeBits =
+      wrapper_memory_bits_to_app(device->physical, pMemoryRequirements->memoryTypeBits);
+}
+
+VKAPI_ATTR void VKAPI_CALL
+wrapper_GetImageMemoryRequirements2(VkDevice _device,
+      const VkImageMemoryRequirementsInfo2 *pInfo,
+      VkMemoryRequirements2 *pMemoryRequirements)
+{
+   VK_FROM_HANDLE(wrapper_device, device, _device);
+
+   device->dispatch_table.GetImageMemoryRequirements2(
+      device->dispatch_handle, pInfo, pMemoryRequirements);
+   pMemoryRequirements->memoryRequirements.memoryTypeBits = wrapper_memory_bits_to_app(
+      device->physical, pMemoryRequirements->memoryRequirements.memoryTypeBits);
+}
+
+VKAPI_ATTR VkResult VKAPI_CALL
+wrapper_GetMemoryFdPropertiesKHR(VkDevice _device,
+      VkExternalMemoryHandleTypeFlagBits handleType, int fd,
+      VkMemoryFdPropertiesKHR *pMemoryFdProperties)
+{
+   VK_FROM_HANDLE(wrapper_device, device, _device);
+   VkResult result = device->dispatch_table.GetMemoryFdPropertiesKHR(
+      device->dispatch_handle, handleType, fd, pMemoryFdProperties);
+
+   if (result == VK_SUCCESS)
+      pMemoryFdProperties->memoryTypeBits =
+         wrapper_memory_bits_to_app(device->physical, pMemoryFdProperties->memoryTypeBits);
+   return result;
+}
+
+VKAPI_ATTR VkResult VKAPI_CALL
+wrapper_GetMemoryHostPointerPropertiesEXT(VkDevice _device,
+      VkExternalMemoryHandleTypeFlagBits handleType, const void *pHostPointer,
+      VkMemoryHostPointerPropertiesEXT *pMemoryHostPointerProperties)
+{
+   VK_FROM_HANDLE(wrapper_device, device, _device);
+   VkResult result = device->dispatch_table.GetMemoryHostPointerPropertiesEXT(
+      device->dispatch_handle, handleType, pHostPointer, pMemoryHostPointerProperties);
+
+   if (result == VK_SUCCESS)
+      pMemoryHostPointerProperties->memoryTypeBits = wrapper_memory_bits_to_app(
+         device->physical, pMemoryHostPointerProperties->memoryTypeBits);
+   return result;
+}
+
+#ifdef VK_USE_PLATFORM_ANDROID_KHR
+VKAPI_ATTR VkResult VKAPI_CALL
+wrapper_GetAndroidHardwareBufferPropertiesANDROID(VkDevice _device,
+      const struct AHardwareBuffer *buffer,
+      VkAndroidHardwareBufferPropertiesANDROID *pProperties)
+{
+   VK_FROM_HANDLE(wrapper_device, device, _device);
+   VkResult result = device->dispatch_table.GetAndroidHardwareBufferPropertiesANDROID(
+      device->dispatch_handle, buffer, pProperties);
+
+   if (result == VK_SUCCESS)
+      pProperties->memoryTypeBits =
+         wrapper_memory_bits_to_app(device->physical, pProperties->memoryTypeBits);
+   return result;
+}
+#endif
 
 VKAPI_ATTR VkResult VKAPI_CALL
 wrapper_CreateImageView(VkDevice _device,
@@ -3750,9 +3945,215 @@ wrapper_log_device_fault(struct wrapper_device *device)
    free(info.pVendorInfos);
 }
 
+/* ------------------------------------------------------------ frame timing
+ *
+ * One line per second (WRAPPER_LOG_LEVEL containing "info") says where the
+ * frame time goes: how many frames were presented, and how long the calls an
+ * application waits in took on average and at most -- vkQueuePresentKHR (a slow
+ * one is a copy through the CPU), vkAcquireNextImageKHR (the display or the
+ * compositor), vkQueueSubmit / vkQueueSubmit2 (the driver) and vkWaitForFences
+ * (the GPU). A run that is slow for no visible reason shows its cause here.
+ * With logging off the cost is one atomic load per call.
+ *
+ * Lock-free: the counters are added with relaxed atomics, and the first present
+ * after a full second wins the right to take the numbers and write the line. */
+#if WRAPPER_CONFIG_FRAME_STATS_LOG
+
+static uint64_t
+wrapper_now_ns(void)
+{
+   struct timespec ts;
+
+   clock_gettime(CLOCK_MONOTONIC, &ts);
+   return (uint64_t)ts.tv_sec * 1000000000ull + (uint64_t)ts.tv_nsec;
+}
+
+static void
+wrapper_frame_stats_write(const uint64_t *calls, const uint64_t *total_ns,
+                          const uint64_t *max_ns, uint64_t elapsed_ns)
+{
+#define AVG_MS(k) ((calls)[k] ? (double)(total_ns)[k] / (double)(calls)[k] / 1e6 : 0.0)
+#define MAX_MS(k) ((double)(max_ns)[k] / 1e6)
+   const double secs = (double)elapsed_ns / 1e9;
+   const double frames = (double)calls[WRAPPER_FRAME_PRESENT];
+
+   WRAPPER_LOG(info,
+      "frame timing: %.0f frame(s) in %.2f s = %.1f fps (%.2f ms per frame) | "
+      "per call, average / worst in ms: present %.2f / %.2f, "
+      "acquire %.2f / %.2f (x%llu), submit %.2f / %.2f (x%llu), "
+      "fence wait %.2f / %.2f (x%llu)",
+      frames, secs, secs > 0.0 ? frames / secs : 0.0,
+      frames > 0.0 ? secs * 1000.0 / frames : 0.0,
+      AVG_MS(WRAPPER_FRAME_PRESENT), MAX_MS(WRAPPER_FRAME_PRESENT),
+      AVG_MS(WRAPPER_FRAME_ACQUIRE), MAX_MS(WRAPPER_FRAME_ACQUIRE),
+      (unsigned long long)calls[WRAPPER_FRAME_ACQUIRE],
+      AVG_MS(WRAPPER_FRAME_SUBMIT), MAX_MS(WRAPPER_FRAME_SUBMIT),
+      (unsigned long long)calls[WRAPPER_FRAME_SUBMIT],
+      AVG_MS(WRAPPER_FRAME_WAIT), MAX_MS(WRAPPER_FRAME_WAIT),
+      (unsigned long long)calls[WRAPPER_FRAME_WAIT]);
+#undef AVG_MS
+#undef MAX_MS
+}
+
+static void
+wrapper_frame_stat(struct wrapper_frame_stats *s, enum wrapper_frame_call kind,
+                   uint64_t t0, uint64_t t1)
+{
+   const uint64_t ns = t1 - t0;
+   uint64_t max = __atomic_load_n(&s->max_ns[kind], __ATOMIC_RELAXED);
+   uint64_t window;
+
+   __atomic_fetch_add(&s->calls[kind], 1, __ATOMIC_RELAXED);
+   __atomic_fetch_add(&s->total_ns[kind], ns, __ATOMIC_RELAXED);
+   while (ns > max &&
+          !__atomic_compare_exchange_n(&s->max_ns[kind], &max, ns, true,
+                                       __ATOMIC_RELAXED, __ATOMIC_RELAXED))
+      ;
+
+   /* the line is written at a frame boundary */
+   if (kind != WRAPPER_FRAME_PRESENT)
+      return;
+
+   window = __atomic_load_n(&s->window_ns, __ATOMIC_RELAXED);
+   if (!window) {
+      /* the first frame starts the first window; what start-up counted is dropped */
+      if (__atomic_compare_exchange_n(&s->window_ns, &window, t1, false,
+                                      __ATOMIC_RELAXED, __ATOMIC_RELAXED)) {
+         for (unsigned k = 0; k < WRAPPER_FRAME_CALL_COUNT; k++) {
+            __atomic_store_n(&s->calls[k], 0, __ATOMIC_RELAXED);
+            __atomic_store_n(&s->total_ns[k], 0, __ATOMIC_RELAXED);
+            __atomic_store_n(&s->max_ns[k], 0, __ATOMIC_RELAXED);
+         }
+      }
+      return;
+   }
+
+   if (t1 <= window || t1 - window < 1000000000ull ||
+       !__atomic_compare_exchange_n(&s->window_ns, &window, t1, false,
+                                    __ATOMIC_RELAXED, __ATOMIC_RELAXED))
+      return;
+
+   uint64_t calls[WRAPPER_FRAME_CALL_COUNT];
+   uint64_t total_ns[WRAPPER_FRAME_CALL_COUNT];
+   uint64_t max_ns[WRAPPER_FRAME_CALL_COUNT];
+
+   for (unsigned k = 0; k < WRAPPER_FRAME_CALL_COUNT; k++) {
+      calls[k] = __atomic_exchange_n(&s->calls[k], 0, __ATOMIC_RELAXED);
+      total_ns[k] = __atomic_exchange_n(&s->total_ns[k], 0, __ATOMIC_RELAXED);
+      max_ns[k] = __atomic_exchange_n(&s->max_ns[k], 0, __ATOMIC_RELAXED);
+   }
+   wrapper_frame_stats_write(calls, total_ns, max_ns, t1 - window);
+}
+
+#endif /* WRAPPER_CONFIG_FRAME_STATS_LOG */
+
+#if WRAPPER_CONFIG_FRAME_STATS_LOG
+
+/* Presenting and acquiring are Mesa's WSI (wsi_QueuePresentKHR and the
+ * wsi_AcquireNextImage* functions of wsi_device_entrypoints); these entry points
+ * only time it, and only while the log level asks for "info". Nothing else about
+ * the call changes. With the switch off they do not exist and the WSI entry
+ * points are called directly, as before. */
+VKAPI_ATTR VkResult VKAPI_CALL
+wrapper_QueuePresentKHR(VkQueue _queue, const VkPresentInfoKHR *pPresentInfo)
+{
+   if (WRAPPER_LOG_LEVEL(info)) {
+      VK_FROM_HANDLE(wrapper_queue, queue, _queue);
+      const uint64_t t0 = wrapper_now_ns();
+      const VkResult result = wsi_QueuePresentKHR(_queue, pPresentInfo);
+
+      wrapper_frame_stat(&queue->device->frame_stats, WRAPPER_FRAME_PRESENT,
+                         t0, wrapper_now_ns());
+      return result;
+   }
+   return wsi_QueuePresentKHR(_queue, pPresentInfo);
+}
+
+VKAPI_ATTR VkResult VKAPI_CALL
+wrapper_AcquireNextImageKHR(VkDevice _device, VkSwapchainKHR swapchain,
+                            uint64_t timeout, VkSemaphore semaphore,
+                            VkFence fence, uint32_t *pImageIndex)
+{
+   if (WRAPPER_LOG_LEVEL(info)) {
+      VK_FROM_HANDLE(wrapper_device, device, _device);
+      const uint64_t t0 = wrapper_now_ns();
+      const VkResult result = wsi_AcquireNextImageKHR(
+         _device, swapchain, timeout, semaphore, fence, pImageIndex);
+
+      wrapper_frame_stat(&device->frame_stats, WRAPPER_FRAME_ACQUIRE,
+                         t0, wrapper_now_ns());
+      return result;
+   }
+   return wsi_AcquireNextImageKHR(
+      _device, swapchain, timeout, semaphore, fence, pImageIndex);
+}
+
+VKAPI_ATTR VkResult VKAPI_CALL
+wrapper_AcquireNextImage2KHR(VkDevice _device,
+                             const VkAcquireNextImageInfoKHR *pAcquireInfo,
+                             uint32_t *pImageIndex)
+{
+   if (WRAPPER_LOG_LEVEL(info)) {
+      VK_FROM_HANDLE(wrapper_device, device, _device);
+      const uint64_t t0 = wrapper_now_ns();
+      const VkResult result = wsi_AcquireNextImage2KHR(
+         _device, pAcquireInfo, pImageIndex);
+
+      wrapper_frame_stat(&device->frame_stats, WRAPPER_FRAME_ACQUIRE,
+                         t0, wrapper_now_ns());
+      return result;
+   }
+   return wsi_AcquireNextImage2KHR(_device, pAcquireInfo, pImageIndex);
+}
+
+#endif /* WRAPPER_CONFIG_FRAME_STATS_LOG */
+
+static VkResult
+wrapper_queue_submit_impl(VkQueue _queue, uint32_t submitCount,
+                          const VkSubmitInfo *pSubmits, VkFence fence);
+static VkResult
+wrapper_queue_submit2_impl(VkQueue _queue, uint32_t submitCount,
+                           const VkSubmitInfo2 *pSubmits, VkFence fence);
+
 VKAPI_ATTR VkResult VKAPI_CALL
 wrapper_QueueSubmit(VkQueue _queue, uint32_t submitCount,
-                    const VkSubmitInfo* pSubmits, VkFence fence)
+                    const VkSubmitInfo *pSubmits, VkFence fence)
+{
+#if WRAPPER_CONFIG_FRAME_STATS_LOG
+   if (WRAPPER_LOG_LEVEL(info)) {
+      VK_FROM_HANDLE(wrapper_queue, queue, _queue);
+      const uint64_t t0 = wrapper_now_ns();
+      const VkResult result = wrapper_queue_submit_impl(_queue, submitCount, pSubmits, fence);
+
+      wrapper_frame_stat(&queue->device->frame_stats, WRAPPER_FRAME_SUBMIT,
+                         t0, wrapper_now_ns());
+      return result;
+   }
+#endif
+   return wrapper_queue_submit_impl(_queue, submitCount, pSubmits, fence);
+}
+
+VKAPI_ATTR VkResult VKAPI_CALL
+wrapper_QueueSubmit2(VkQueue _queue, uint32_t submitCount,
+                     const VkSubmitInfo2 *pSubmits, VkFence fence)
+{
+#if WRAPPER_CONFIG_FRAME_STATS_LOG
+   if (WRAPPER_LOG_LEVEL(info)) {
+      VK_FROM_HANDLE(wrapper_queue, queue, _queue);
+      const uint64_t t0 = wrapper_now_ns();
+      const VkResult result = wrapper_queue_submit2_impl(_queue, submitCount, pSubmits, fence);
+
+      wrapper_frame_stat(&queue->device->frame_stats, WRAPPER_FRAME_SUBMIT,
+                         t0, wrapper_now_ns());
+      return result;
+   }
+#endif
+   return wrapper_queue_submit2_impl(_queue, submitCount, pSubmits, fence);
+}
+
+static VkResult
+wrapper_queue_submit_impl(VkQueue _queue, uint32_t submitCount,
+                          const VkSubmitInfo* pSubmits, VkFence fence)
 {
    VK_FROM_HANDLE(wrapper_queue, queue, _queue);
    if (queue->device->query_reset_queue && vk_device_is_lost(&queue->device->vk))
@@ -3799,9 +4200,9 @@ wrapper_QueueSubmit(VkQueue _queue, uint32_t submitCount,
    return result;
 }
 
-VKAPI_ATTR VkResult VKAPI_CALL
-wrapper_QueueSubmit2(VkQueue _queue, uint32_t submitCount,
-                     const VkSubmitInfo2* pSubmits, VkFence fence)
+static VkResult
+wrapper_queue_submit2_impl(VkQueue _queue, uint32_t submitCount,
+                           const VkSubmitInfo2* pSubmits, VkFence fence)
 {
    VK_FROM_HANDLE(wrapper_queue, queue, _queue);
    if (queue->device->query_reset_queue && vk_device_is_lost(&queue->device->vk))
@@ -4065,6 +4466,16 @@ wrapper_WaitForFences(VkDevice _device,
 					  uint64_t timeout)
 {
    VK_FROM_HANDLE(wrapper_device, device, _device);
+#if WRAPPER_CONFIG_FRAME_STATS_LOG
+   if (WRAPPER_LOG_LEVEL(info)) {
+      const uint64_t t0 = wrapper_now_ns();
+      const VkResult result = device->dispatch_table.WaitForFences(
+         device->dispatch_handle, fenceCount, pFences, waitAll, timeout);
+
+      wrapper_frame_stat(&device->frame_stats, WRAPPER_FRAME_WAIT, t0, wrapper_now_ns());
+      return result;
+   }
+#endif
    return device->dispatch_table.WaitForFences(
       device->dispatch_handle, fenceCount, pFences, waitAll, timeout);
 }

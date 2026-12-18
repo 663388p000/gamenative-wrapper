@@ -10,11 +10,82 @@
  * when the native driver does not expose VK_EXT_robustness2. */
 #define WRAPPER_CONFIG_D3D_NULL_DESCRIPTOR_EMULATION 1
 
-/* robustBufferAccess2 and robustImageAccess2 are native-only: bounds checking
- * cannot be reproduced outside the GPU, so there are deliberately no fake
- * switches for them. multiDrawIndirect and VK_EXT_multi_draw are different --
- * they have a real emulation, the multi-draw engine (wrapper_multidraw.c), and
- * its switches below. */
+/* ------------------------------------------------------------------------
+ * robustBufferAccess2 and robustImageAccess2 (VK_EXT_robustness2)
+ *
+ * Native first, like every feature: a driver that reports the bit is used as it
+ * is. Nothing is reported that nothing backs.
+ *
+ * robustBufferAccess2 is emulated on top of the driver's robustBufferAccess (the
+ * driver must have that one; the application has to enable it too, as the
+ * specification demands). On the GPU this wrapper serves, a READ past the end of
+ * a buffer already returns zero; a WRITE or an ATOMIC past the end of the
+ * descriptor range does not, it lands in whatever follows the range. The
+ * wrapper adds that missing strict half inside the shader: every store or
+ * atomic to a storage buffer's trailing runtime array is wrapped in
+ * "if (index < OpArrayLength)", and an atomic that is skipped yields zero
+ * (wrapper_spirv_emu.cpp, wrapper_spv_guard_buffer_writes). Only shaders of an
+ * application that enabled robustBufferAccess2 are touched.
+ *
+ * What the pass can not reach is left exactly as the application wrote it (the
+ * first such shader is logged): stores to fixed-size members of a buffer block,
+ * arrays of buffer descriptors, loop-header blocks, pointers that are not an
+ * access chain on a variable, a 64-bit index. Uniform buffers, vertex buffers
+ * and images keep what the driver does. D3D translation layers (DXVK, vkd3d)
+ * declare structured and raw buffers as exactly the runtime array this covers.
+ *
+ *   WRAPPER_CONFIG_ROBUST_BUFFER_ACCESS2_EMULATION
+ *       1: back robustBufferAccess2 when the driver lacks it and report it
+ *       0: report only what the driver reports
+ *   WRAPPER_CONFIG_ROBUST_BUFFER_ACCESS2_D3D_ONLY
+ *       0: every application is offered it (default, like multiViewport)
+ *       1: only DXVK and vkd3d
+ *
+ * robustImageAccess2 can not be rebuilt in the shader: the strict rules depend
+ * on the image view's format (which components are missing, what alpha is read
+ * outside), and a shader does not know it. What exists is the claim that was
+ * always made for vkd3d, now only made on top of a driver that really has
+ * robustImageAccess (out-of-range reads return zero there):
+ *
+ *   WRAPPER_CONFIG_ROBUST_IMAGE_ACCESS2_VKD3D_CLAIM
+ *       1: report it to vkd3d when the driver has robustImageAccess
+ *       0: never report it unless the driver has it
+ *
+ * Plain compile-time switches: edit the number, rebuild.
+ * ---------------------------------------------------------------------- */
+#define WRAPPER_CONFIG_ROBUST_BUFFER_ACCESS2_EMULATION 1
+#define WRAPPER_CONFIG_ROBUST_BUFFER_ACCESS2_D3D_ONLY 0
+#define WRAPPER_CONFIG_ROBUST_IMAGE_ACCESS2_VKD3D_CLAIM 1
+
+/* multiDrawIndirect and VK_EXT_multi_draw have a real emulation too, the
+ * multi-draw engine (wrapper_multidraw.c), and its switches below. */
+
+/* ------------------------------------------------------------------------
+ * Native or emulated? The driver is asked first, and its number decides.
+ *
+ * A feature bit alone does not make a driver "have" the feature: the limit
+ * that gives it a meaning has to be big enough too. A driver whose number is
+ * below the minimum here is treated as lacking the feature: the wrapper backs
+ * it itself and reports its own (larger) limit; the log line of the physical
+ * device says "not used as native" and why.
+ *
+ *   WRAPPER_CONFIG_NATIVE_MIN_DRAW_INDIRECT_COUNT   maxDrawIndirectCount
+ *                                                   (multiDrawIndirect)
+ *   WRAPPER_CONFIG_NATIVE_MIN_MULTI_DRAW_COUNT      maxMultiDrawCount
+ *                                                   (VK_EXT_multi_draw)
+ *   WRAPPER_CONFIG_NATIVE_MIN_VIEWPORTS             maxViewports
+ *                                                   (multiViewport)
+ *
+ * 3 is the value asked for: one or two draws / viewports per call is not worth
+ * using natively. 1 accepts every driver that reports the bit; 0 is not valid.
+ * Vulkan 1.1 multiview (VK_KHR_multiview, view masks) is a different thing
+ * and always the driver's own.
+ *
+ * Plain compile-time switches: edit the number, rebuild.
+ * ---------------------------------------------------------------------- */
+#define WRAPPER_CONFIG_NATIVE_MIN_DRAW_INDIRECT_COUNT 3u
+#define WRAPPER_CONFIG_NATIVE_MIN_MULTI_DRAW_COUNT 3u
+#define WRAPPER_CONFIG_NATIVE_MIN_VIEWPORTS 3u
 
 /* ------------------------------------------------------------------------
  * Multi-draw engine (wrapper_multidraw.c)
@@ -27,13 +98,16 @@
  * is; the engine only backs what the driver lacks.
  *
  * "Has it" is decided from the driver's own numbers, not from the feature bit
- * alone. A driver counts as having
+ * alone (WRAPPER_CONFIG_NATIVE_MIN_* just below). A driver counts as having
  *   multiDrawIndirect   only when it reports the feature AND its
- *                       maxDrawIndirectCount is above 1;
+ *                       maxDrawIndirectCount is at least
+ *                       WRAPPER_CONFIG_NATIVE_MIN_DRAW_INDIRECT_COUNT;
  *   VK_EXT_multi_draw   only when it has the extension, reports multiDraw AND
- *                       its maxMultiDrawCount is above 1.
- * A feature bit that comes with "one draw per call" buys nothing, so such a
- * driver is treated as lacking it and the engine backs it (the log says so).
+ *                       its maxMultiDrawCount is at least
+ *                       WRAPPER_CONFIG_NATIVE_MIN_MULTI_DRAW_COUNT.
+ * A feature bit that comes with "one or two draws per call" buys nothing, so
+ * such a driver is treated as lacking it and the engine backs it (the log says
+ * so).
  *
  * Plain compile-time switches: edit the number, rebuild. Nothing in this
  * section is read from the environment.
@@ -95,14 +169,16 @@
  * Multiple viewports (wrapper_emu.c)
  *
  * Native first, judged by the driver's numbers: a driver counts as having
- * multiViewport only when it reports the feature AND maxViewports is above 1.
- * Vulkan 1.1 multiview (VK_KHR_multiview, view masks) is a different thing and
- * is always the driver's own: nothing here touches it.
+ * multiViewport only when it reports the feature AND maxViewports is at least
+ * WRAPPER_CONFIG_NATIVE_MIN_VIEWPORTS. Vulkan 1.1 multiview (VK_KHR_multiview,
+ * view masks) is a different thing and is always the driver's own: nothing
+ * here touches it.
  *
  * Plain compile-time switches: edit the number, rebuild.
  * ---------------------------------------------------------------------- */
 
-/* The driver has no usable multiViewport (feature off, or maxViewports of 1).
+/* The driver has no usable multiViewport (feature off, or maxViewports below
+ * WRAPPER_CONFIG_NATIVE_MIN_VIEWPORTS).
  * 1: the wrapper reports multiViewport = true with
  *    maxViewports = WRAPPER_CONFIG_MULTIVIEWPORT_ADVERTISED_MAX and backs it
  *    by passing viewport 0 / scissor 0 to the driver: an application that
@@ -119,6 +195,26 @@
 /* maxViewports reported while emulating. 16 is the Vulkan minimum of a driver
  * that has the feature; it cannot be set lower. */
 #define WRAPPER_CONFIG_MULTIVIEWPORT_ADVERTISED_MAX 16u
+
+/* ------------------------------------------------------------------------
+ * Pipeline rewrite (wrapper_emu.c, called from vkCreateGraphicsPipelines)
+ *
+ * Every emulation that lives in a pipeline (clip / cull distance, polygonMode
+ * LINE / POINT, depthClamp, the viewport count) is carried out here.
+ *
+ * Plain compile-time switches: edit the number, rebuild.
+ * ---------------------------------------------------------------------- */
+
+/* 1: each pipeline is looked at before it goes to the driver and rewritten
+ *    where an emulated feature is used.
+ * 0: pipelines go to the driver exactly as the application described them
+ *    (every pipeline emulation is then off, whatever the features report). */
+#define WRAPPER_CONFIG_PIPELINE_REWRITE 1
+
+/* 1: a rewritten pipeline the driver refuses is created again, exactly as the
+ *    application described it (the application still gets a pipeline).
+ * 0: the driver's refusal is returned as it is. */
+#define WRAPPER_CONFIG_PIPELINE_REWRITE_RETRY 1
 
 /* ------------------------------------------------------------------------
  * textureCompressionBC

@@ -66,7 +66,7 @@ VK_DEFINE_HANDLE_CASTS(wrapper_instance, vk.base, VkInstance,
  *   depth_clamp          VK_EXT_depth_clip_enable (clip off == clamp); only
  *                        when the driver has no depthClamp itself
  *   multi_viewport       the driver has no usable multiViewport (feature off or
- *                        maxViewports == 1): offered with maxViewports raised,
+ *                        maxViewports below WRAPPER_CONFIG_NATIVE_MIN_VIEWPORTS): offered with maxViewports raised,
  *                        viewport / scissor counts cut to 1 before the driver
  *   multi_draw_indirect  multi-draw engine (wrapper_multidraw.c): one native
  *                        draw per entry, in order
@@ -104,6 +104,13 @@ struct wrapper_emu {
    bool multi_draw_indirect;
    bool multi_draw_ext;
    bool viewport_index_layer;
+   /* VK_EXT_robustness2. robust_buffer_access2: the driver has robustBufferAccess
+    * but not robustBufferAccess2; shaders are rewritten so that a store or an
+    * atomic past the end of a storage buffer is dropped (wrapper_spirv_emu.cpp,
+    * guard_buffer_writes). robust_image_access2: reported on top of the driver's
+    * robustImageAccess; nothing is rewritten. */
+   bool robust_buffer_access2;
+   bool robust_image_access2;
 };
 
 /* The two dma-buf heaps host-visible memory is allocated from. */
@@ -266,10 +273,15 @@ struct wrapper_device {
 
    VkBuffer null_buffer;
    VkDeviceMemory null_buffer_memory;
+   VkBufferView null_buffer_view;      /* RGBA8 view of null_buffer: the null texel buffer */
    VkImage null_image;
    VkDeviceMemory null_image_memory;
    VkImageView null_image_view;
    VkSampler null_sampler;
+   /* nullDescriptor emulation: the entries of the descriptor update templates
+    * that name a resource (VkDescriptorUpdateTemplate -> struct wrapper_null_template). */
+   simple_mtx_t null_template_mutex;
+   struct hash_table_u64 *null_template_table;
 
    /* BCn -> ASTC compute transcode state. */
    simple_mtx_t bcn_gpu_mutex;
@@ -522,6 +534,11 @@ struct wrapper_emu_rewrite {
    uint32_t block_count, block_cap;
    VkShaderModule *modules;               /* temporary shader modules to destroy */
    uint32_t module_count, module_cap;
+   /* what this call changed, for the log line */
+   uint32_t n_clip, n_clip_dropped;       /* clip distance: lowered / ignored          */
+   uint32_t n_cull, n_cull_dropped;       /* cull distance: geometry shader / ignored  */
+   uint32_t n_fill;                       /* polygonMode LINE / POINT as geometry      */
+   uint32_t n_depth_clamp, n_viewports;
 };
 
 /* Decides what is emulated, adjusts the advertised features/limits. */
@@ -547,7 +564,11 @@ void wrapper_emu_rewrite_free(struct wrapper_device *device,
 
 /* SPIR-V changes every module bound for the driver needs (drops what the GPU
  * can not compile, translates SPV_EXT_shader_viewport_index_layer, ...).
- * *words is a malloc'ed writable module that may be shrunk or replaced. */
+ * *words is a malloc'ed writable module that may be shrunk or replaced.
+ * wrapper_CreateShaderModule runs it on every module (when
+ * wrapper_emu_module_fixup_wanted() says there is anything to do) and the
+ * pipeline rewrite runs it on the modules it makes. */
+bool wrapper_emu_module_fixup_wanted(const struct wrapper_device *device);
 void wrapper_emu_fixup_module(const struct wrapper_device *device,
                               uint32_t **words, size_t *bytes);
 

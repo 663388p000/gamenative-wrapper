@@ -765,10 +765,11 @@ wrapper_GetPhysicalDeviceFeatures2(VkPhysicalDevice physicalDevice,
          if (s->sType == VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_ROBUSTNESS_2_FEATURES_EXT) {
             VkPhysicalDeviceRobustness2FeaturesEXT *r2 =
                (VkPhysicalDeviceRobustness2FeaturesEXT *)s;
-            r2->robustBufferAccess2 = VK_TRUE;
+            /* robustBufferAccess2 and robustImageAccess2 were filled in from the
+             * feature plan above (wrapper_emu.c): the driver's own, or backed.
+             * nullDescriptor is backed by the canonical null resources
+             * (wrapper_create_null_resources). */
             r2->nullDescriptor = VK_TRUE;
-            if (pdevice->is_vkd3d)
-               r2->robustImageAccess2 = VK_TRUE;
          }
          if (s->sType == VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_EXTENDED_DYNAMIC_STATE_FEATURES_EXT) {
             ((VkPhysicalDeviceExtendedDynamicStateFeaturesEXT *)s)->extendedDynamicState = VK_TRUE;

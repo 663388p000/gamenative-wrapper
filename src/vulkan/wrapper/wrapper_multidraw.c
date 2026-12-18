@@ -4,7 +4,8 @@
  * vkCmdDrawIndirect and vkCmdDrawIndexedIndirect with drawCount > 1 need the
  * multiDrawIndirect feature. The Mali driver does not have it (it reports
  * multiDrawIndirect = false, which limits drawCount to 1; a driver that sets
- * the bit but keeps maxDrawIndirectCount at 1 is treated the same way), so such
+ * the bit but whose maxDrawIndirectCount is below
+ * WRAPPER_CONFIG_NATIVE_MIN_DRAW_INDIRECT_COUNT is treated the same way), so such
  * a command is invalid usage there and what the driver does with it is
  * undefined. Direct3D 12 (vkd3d) asks for the feature outright. This engine
  * sits between the application and the driver for exactly those two commands.

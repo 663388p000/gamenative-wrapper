@@ -26,15 +26,20 @@
  *                        there (wrapper_config.h says who is offered it).
  *                        Only when the driver does not have it: a driver has
  *                        it when it reports the feature AND a
- *                        maxDrawIndirectCount above 1.
+ *                        maxDrawIndirectCount of at least
+ *                        WRAPPER_CONFIG_NATIVE_MIN_DRAW_INDIRECT_COUNT (3).
  *   VK_EXT_multi_draw    vkCmdDrawMultiEXT / vkCmdDrawMultiIndexedEXT on the
  *                        same multi-draw engine and the same switches
  *                        (wrapper_multidraw.c): one native draw per entry, in
  *                        order. Only when the driver does not have it: the
  *                        extension, its multiDraw feature AND a
- *                        maxMultiDrawCount above 1. DrawIndex reads 0 there.
+ *                        maxMultiDrawCount of at least
+ *                        WRAPPER_CONFIG_NATIVE_MIN_MULTI_DRAW_COUNT (3).
+ *                        DrawIndex reads 0 there.
  *   multiViewport        a driver has it when it reports the feature AND a
- *                        maxViewports above 1; otherwise the application is
+ *                        maxViewports of at least
+ *                        WRAPPER_CONFIG_NATIVE_MIN_VIEWPORTS (3); otherwise
+ *                        the application is
  *                        offered it with maxViewports raised, and the draws
  *                        use viewport 0 / scissor 0 (viewport and scissor
  *                        counts are cut to 1 in pipelines and in the
@@ -86,6 +91,12 @@
 #error "WRAPPER_CONFIG_MULTIVIEWPORT_ADVERTISED_MAX must be at least 16 (the Vulkan minimum when multiViewport is supported)"
 #endif
 
+#if WRAPPER_CONFIG_NATIVE_MIN_DRAW_INDIRECT_COUNT < 1 || \
+    WRAPPER_CONFIG_NATIVE_MIN_MULTI_DRAW_COUNT < 1 || \
+    WRAPPER_CONFIG_NATIVE_MIN_VIEWPORTS < 1
+#error "WRAPPER_CONFIG_NATIVE_MIN_* must be at least 1 (1 = the feature bit alone decides)"
+#endif
+
 /* ------------------------------------------------------------------ plan */
 
 static const char *
@@ -95,12 +106,13 @@ state_str(bool native, bool emulated)
 }
 
 /* What the driver really offers, judged by its numbers and not by the feature
- * bit alone. A feature that comes with "one draw per call" or "one viewport"
- * buys the application nothing, so it does not count as native. */
+ * bit alone. A feature that comes with "one or two draws per call" or "one or
+ * two viewports" buys the application nothing, so it does not count as native
+ * (the minimums are WRAPPER_CONFIG_NATIVE_MIN_*, 3 each). */
 struct emu_native {
-   bool multi_draw_indirect;   /* feature && maxDrawIndirectCount > 1                  */
-   bool multi_draw;            /* extension && feature && maxMultiDrawCount > 1        */
-   bool multi_viewport;        /* feature && maxViewports > 1                          */
+   bool multi_draw_indirect;   /* feature && maxDrawIndirectCount >= MIN_DRAW_INDIRECT_COUNT */
+   bool multi_draw;            /* extension && feature && maxMultiDrawCount >= MIN_MULTI_DRAW_COUNT */
+   bool multi_viewport;        /* feature && maxViewports >= MIN_VIEWPORTS             */
 };
 
 static const char *
@@ -132,7 +144,8 @@ log_feature_plan(const struct wrapper_physical_device *pdevice, const struct emu
       "multiViewport=%d(%s, maxViewports %u -> %u) "
       "multiDrawIndirect=%d(%s, maxDrawIndirectCount %u -> %u) "
       "multiDraw=%d(%s, maxMultiDrawCount %u -> %u) "
-      "textureCompressionBC=%d(%s) | geometry=%d tessellation=%d "
+      "textureCompressionBC=%d(%s) robustBufferAccess2=%d(%s) robustImageAccess2=%d(%s) | "
+      "geometry=%d tessellation=%d "
       "shaderInt64=%d shaderFloat64=%d drawIndirectFirstInstance=%d imageGatherExtended=%d",
       sup->shaderClipDistance, state_str(base->shaderClipDistance, emu->clip_distance),
       sup->shaderCullDistance, state_str(base->shaderCullDistance, emu->cull_distance),
@@ -150,6 +163,10 @@ log_feature_plan(const struct wrapper_physical_device *pdevice, const struct emu
       emu->multi_draw_ext ? WRAPPER_CONFIG_MULTIDRAW_ADVERTISED_MAX_COUNT
                           : pdevice->native_max_multi_draw_count,
       sup->textureCompressionBC, bc_state_str(base, sup),
+      sup->robustBufferAccess2, state_str(base->robustBufferAccess2, emu->robust_buffer_access2),
+      sup->robustImageAccess2,
+      base->robustImageAccess2 ? "native" :
+         emu->robust_image_access2 ? "claimed on robustImageAccess, not rebuilt" : "off",
       sup->geometryShader, sup->tessellationShader,
       sup->shaderInt64, sup->shaderFloat64,
       sup->drawIndirectFirstInstance, sup->shaderImageGatherExtended);
@@ -158,15 +175,27 @@ log_feature_plan(const struct wrapper_physical_device *pdevice, const struct emu
     * is the line that explains "the driver has it, why is the engine on". */
    if (base->multiDrawIndirect && !nat->multi_draw_indirect)
       WRAPPER_LOG(info, "multiDrawIndirect: the driver reports the feature but "
-                        "maxDrawIndirectCount is %u, one draw per call: not used as native",
-                  drv->maxDrawIndirectCount);
+                        "maxDrawIndirectCount is %u, below the %u needed to count as "
+                        "native: not used as native",
+                  drv->maxDrawIndirectCount, WRAPPER_CONFIG_NATIVE_MIN_DRAW_INDIRECT_COUNT);
    if (ext->EXT_multi_draw && !nat->multi_draw)
       WRAPPER_LOG(info, "VK_EXT_multi_draw: the driver has the extension but "
-                        "multiDraw=%d maxMultiDrawCount=%u: not used as native",
-                  base->multiDraw, pdevice->native_max_multi_draw_count);
+                        "multiDraw=%d maxMultiDrawCount=%u (%u needed to count as native): "
+                        "not used as native",
+                  base->multiDraw, pdevice->native_max_multi_draw_count,
+                  WRAPPER_CONFIG_NATIVE_MIN_MULTI_DRAW_COUNT);
    if (base->multiViewport && !nat->multi_viewport)
       WRAPPER_LOG(info, "multiViewport: the driver reports the feature but "
-                        "maxViewports is %u: not used as native", drv->maxViewports);
+                        "maxViewports is %u, below the %u needed to count as native: "
+                        "not used as native",
+                  drv->maxViewports, WRAPPER_CONFIG_NATIVE_MIN_VIEWPORTS);
+   if (!base->robustBufferAccess2 && !emu->robust_buffer_access2 && !base->robustBufferAccess)
+      WRAPPER_LOG(info, "robustBufferAccess2: not emulated, the driver lacks robustBufferAccess "
+                        "that it has to be built on");
+   if (emu->robust_buffer_access2)
+      WRAPPER_LOG(info, "robustBufferAccess2: emulated on the driver's robustBufferAccess: reads "
+                        "past the end of a buffer are the driver's, stores and atomics past the end "
+                        "of a storage buffer's runtime array are dropped by a shader guard");
    if (sup->textureCompressionBC && !base->textureCompressionBC)
       WRAPPER_LOG(info, "textureCompressionBC: reported true by the wrapper (the driver says "
                         "false). There is no BC decoder in this build: the BC formats stay "
@@ -191,6 +220,24 @@ multi_viewport_wanted(const struct wrapper_physical_device *pdevice)
 #endif
 }
 
+/* Is the emulated robustBufferAccess2 offered to this application? Policy only:
+ * WRAPPER_CONFIG_ROBUST_BUFFER_ACCESS2_EMULATION / _D3D_ONLY. */
+static bool
+robust_buffer_access2_wanted(const struct wrapper_physical_device *pdevice)
+{
+#if !WRAPPER_CONFIG_ROBUST_BUFFER_ACCESS2_EMULATION
+   (void)pdevice;
+   return false;
+#elif WRAPPER_CONFIG_ROBUST_BUFFER_ACCESS2_D3D_ONLY
+   const char *eng = pdevice->instance->vk.app_info.engine_name;
+
+   return eng && (strstr(eng, "DXVK") || strstr(eng, "vkd3d"));
+#else
+   (void)pdevice;
+   return true;
+#endif
+}
+
 void
 wrapper_emu_init_physical(struct wrapper_physical_device *pdevice)
 {
@@ -206,12 +253,15 @@ wrapper_emu_init_physical(struct wrapper_physical_device *pdevice)
    api = MIN2(api, pdevice->properties2.properties.apiVersion);
 
    /* Asked first: what does the driver really have? A feature bit alone is not
-    * enough, the limit that gives it a meaning has to be above 1 as well. */
+    * enough, the limit that gives it a meaning has to reach the minimum in
+    * wrapper_config.h (3) as well. */
    const struct emu_native nat = {
-      .multi_draw_indirect = base->multiDrawIndirect && drv->maxDrawIndirectCount > 1,
+      .multi_draw_indirect = base->multiDrawIndirect &&
+                             drv->maxDrawIndirectCount >= WRAPPER_CONFIG_NATIVE_MIN_DRAW_INDIRECT_COUNT,
       .multi_draw = ext->EXT_multi_draw && base->multiDraw &&
-                    pdevice->native_max_multi_draw_count > 1,
-      .multi_viewport = base->multiViewport && drv->maxViewports > 1,
+                    pdevice->native_max_multi_draw_count >= WRAPPER_CONFIG_NATIVE_MIN_MULTI_DRAW_COUNT,
+      .multi_viewport = base->multiViewport &&
+                        drv->maxViewports >= WRAPPER_CONFIG_NATIVE_MIN_VIEWPORTS,
    };
 
    memset(emu, 0, sizeof(*emu));
@@ -241,7 +291,7 @@ wrapper_emu_init_physical(struct wrapper_physical_device *pdevice)
       }
 
       /* multiDrawIndirect: the driver does not have it (feature off, or a
-       * maxDrawIndirectCount of 1) and the multi-draw engine stands in for it
+       * maxDrawIndirectCount below the minimum) and the multi-draw engine stands in for it
        * (one native draw per entry). Whether it is offered is policy:
        * WRAPPER_CONFIG_MULTI_DRAW_INDIRECT_EMULATION and
        * WRAPPER_CONFIG_MULTIDRAW_D3D_ONLY, see wrapper_multidraw_wanted(). */
@@ -249,7 +299,7 @@ wrapper_emu_init_physical(struct wrapper_physical_device *pdevice)
          emu->multi_draw_indirect = true;
 
       /* VK_EXT_multi_draw: the driver does not have the extension, its
-       * feature, or a maxMultiDrawCount above 1, and the same engine stands in
+       * feature, or a maxMultiDrawCount of at least the minimum, and the same engine stands in
        * for it (one native draw per entry), under the same policy as
        * multiDrawIndirect: wrapper_multidraw_wanted(). */
       if (!nat.multi_draw && wrapper_multidraw_wanted(pdevice)) {
@@ -259,13 +309,28 @@ wrapper_emu_init_physical(struct wrapper_physical_device *pdevice)
       }
 
       /* multiViewport: the driver does not have it (feature off, or a
-       * maxViewports of 1). Offered with the Vulkan minimum of 16 viewports;
+       * maxViewports below the minimum). Offered with the Vulkan minimum of 16 viewports;
        * the draws use viewport 0 (see rewrite_viewports and the
        * vkCmdSetViewport / Scissor entry points below). */
       if (!nat.multi_viewport && multi_viewport_wanted(pdevice)) {
          emu->multi_viewport = true;
          sup->multiViewport = true;
       }
+
+      /* robustBufferAccess2: the driver does not have it but has the
+       * robustBufferAccess it is built on (reads past the end of a buffer are
+       * zero there); the shader guard adds the dropped stores and atomics.
+       * Policy: robust_buffer_access2_wanted(). */
+      if (!base->robustBufferAccess2 && base->robustBufferAccess &&
+          robust_buffer_access2_wanted(pdevice))
+         emu->robust_buffer_access2 = true;
+
+      /* robustImageAccess2: not rebuilt, see wrapper_config.h. The claim made
+       * for vkd3d stays, on top of a driver that has robustImageAccess. */
+#if WRAPPER_CONFIG_ROBUST_IMAGE_ACCESS2_VKD3D_CLAIM
+      if (!base->robustImageAccess2 && base->robustImageAccess && pdevice->is_vkd3d)
+         emu->robust_image_access2 = true;
+#endif
 
       /* textureCompressionBC is the wrapper's answer, not the driver's. The
        * application's request for it is kept (wrapper_device.c puts its value
@@ -288,6 +353,10 @@ wrapper_emu_init_physical(struct wrapper_physical_device *pdevice)
    sup->multiDrawIndirect = base->multiDrawIndirect || emu->multi_draw_indirect;
    sup->multiDraw = base->multiDraw || emu->multi_draw_ext;
    sup->multiViewport = base->multiViewport || emu->multi_viewport;
+   sup->robustBufferAccess2 = base->robustBufferAccess2 || emu->robust_buffer_access2;
+   sup->robustImageAccess2 = base->robustImageAccess2 || emu->robust_image_access2;
+   if (emu->robust_buffer_access2 || emu->robust_image_access2)
+      pdevice->vk.supported_extensions.EXT_robustness2 = true;
 
    log_feature_plan(pdevice, &nat);
 }
@@ -360,6 +429,7 @@ wrapper_emu_init_device(struct wrapper_device *device)
    device->emu.multi_viewport &= device->vk.enabled_features.multiViewport;
    device->emu.multi_draw_indirect &= device->vk.enabled_features.multiDrawIndirect;
    device->emu.multi_draw_ext &= device->vk.enabled_features.multiDraw;
+   device->emu.robust_buffer_access2 &= device->vk.enabled_features.robustBufferAccess2;
 
    device->emu_depth_clip =
       device->emu.depth_clamp &&
@@ -521,6 +591,21 @@ shader_vs_info(struct wrapper_device *device, struct wrapper_emu_shader *s,
    return wrapper_spv_analyze(s->code, s->size, WSPV_VERTEX, entry, out) && out->found;
 }
 
+/* Is there any module-level change this device can need? (False for a driver
+ * that has all of it natively; the scan in wrapper_emu_fixup_module() is cheap
+ * either way: it reads the capabilities and entry points only.) */
+bool
+wrapper_emu_module_fixup_wanted(const struct wrapper_device *device)
+{
+   const struct vk_features *base = &device->physical->base_supported_features;
+   const struct vk_device_extension_table *ext = &device->physical->base_supported_extensions;
+
+   return !base->shaderClipDistance || !base->shaderCullDistance ||
+          !base->multiViewport || device->emu.multi_viewport ||
+          !ext->EXT_shader_viewport_index_layer ||
+          device->emu.robust_buffer_access2;
+}
+
 /*
  * SPIR-V changes every module bound for the driver needs, whichever pipeline
  * ends up using it. *words is a malloc'ed, writable module; it may be shrunk
@@ -531,6 +616,8 @@ shader_vs_info(struct wrapper_device *device, struct wrapper_emu_shader *s,
  *  - SPV_EXT_shader_viewport_index_layer becomes the Vulkan 1.2 capabilities
  *  - a geometry shader writing gl_ViewportIndex without multiViewport keeps
  *    running, the index goes to a private variable (viewport 0)
+ *  - robustBufferAccess2: a store or an atomic past the end of a storage
+ *    buffer's runtime array is skipped (only when the application enabled it)
  */
 void
 wrapper_emu_fixup_module(const struct wrapper_device *device, uint32_t **words, size_t *bytes)
@@ -564,12 +651,39 @@ wrapper_emu_fixup_module(const struct wrapper_device *device, uint32_t **words, 
       *bytes = nsize;
    }
 
+   /* the viewport index goes when the driver has no multiViewport, and also
+    * when the wrapper's own multiViewport stands in for a driver value that is
+    * too small to count as native (only viewport 0 reaches the driver) */
    if ((flags & WSPV_SCAN_GEOMETRY) && (flags & WSPV_SCAN_MULTI_VIEWPORT) &&
-       !base->multiViewport &&
+       (!base->multiViewport || device->emu.multi_viewport) &&
        wrapper_spv_strip_viewport_index_gs(*words, *bytes, NULL, &n, &nsize)) {
       free(*words);
       *words = n;
       *bytes = nsize;
+   }
+
+   /* last: this also covers the modules the passes above produced */
+   if ((flags & WSPV_SCAN_STORAGE_BUFFER) && device->emu.robust_buffer_access2) {
+      static bool logged_guard, logged_skip;
+      struct wrapper_spv_guard_stats gs;
+
+      if (wrapper_spv_guard_buffer_writes(*words, *bytes, &n, &nsize, &gs)) {
+         free(*words);
+         *words = n;
+         *bytes = nsize;
+         if (!logged_guard) {
+            logged_guard = true;
+            WRAPPER_LOG(info, "robustBufferAccess2: guarded %u store(s) and %u atomic(s) in the "
+                              "first shader that writes a storage buffer (%u left as written)",
+                        gs.stores, gs.atomics, gs.skipped);
+         }
+      }
+      if (gs.skipped && !logged_skip) {
+         logged_skip = true;
+         WRAPPER_LOG(info, "robustBufferAccess2: %u storage-buffer write(s) in a shader can not be "
+                           "guarded (fixed-size member, array of buffers, loop header, ...): left "
+                           "as the application wrote them", gs.skipped);
+      }
    }
 }
 
@@ -666,6 +780,8 @@ rewrite_rasterization(struct wrapper_device *device, struct wrapper_emu_rewrite 
    if (!n)
       return;
    *n = *rs;
+   if (clamp)
+      rw->n_depth_clamp++;
 
    if (fill)
       n->polygonMode = VK_POLYGON_MODE_FILL;
@@ -700,6 +816,7 @@ rewrite_viewports(struct wrapper_emu_rewrite *rw, VkGraphicsPipelineCreateInfo *
    if (!n)
       return;
    *n = *vp;
+   rw->n_viewports++;
    n->viewportCount = MIN2(n->viewportCount, 1);
    n->scissorCount = MIN2(n->scissorCount, 1);
    info->pViewportState = n;
@@ -736,6 +853,27 @@ stage_replace(struct stage_code *s, uint32_t *words, size_t size)
 }
 
 /*
+ * The distances can't be reproduced for this pipeline: the vertex shader keeps
+ * running, the distances go to a private variable and are ignored. The point
+ * is the driver: it must never be handed a ClipDistance / CullDistance builtin
+ * it can not compile (the Mali compiler crashes on them).
+ */
+static bool
+stage_drop_distance(struct stage_code *vs, const char *entry, bool cull)
+{
+   uint32_t *code = NULL;
+   size_t size = 0;
+   const bool ok = cull ? wrapper_spv_lower_cull_vs(vs->code, vs->size, entry,
+                                                    WSPV_LOCATION_NONE, &code, &size)
+                        : wrapper_spv_lower_clip_vs(vs->code, vs->size, entry,
+                                                    WSPV_LOCATION_NONE, &code, &size);
+
+   if (ok)
+      stage_replace(vs, code, size);
+   return ok;
+}
+
+/*
  * The shader side of a pipeline:
  *
  *  1. clip distance      VS + FS lowered (vertex + fragment pipelines only)
@@ -743,8 +881,11 @@ stage_replace(struct stage_code *s, uint32_t *words, size_t size)
  *     polygonMode        outputs is added; the vertex shader first exports the
  *     LINE / POINT       cull distances as a varying the geometry shader reads
  *
- * Anything that can't be done exactly leaves that part of the pipeline as the
- * application wrote it.
+ * Whatever can't be done exactly (no fragment shader, a pipeline that already
+ * has geometry / tessellation stages, no room for the extra varying, ...) is
+ * done approximately: the distances are dropped from the vertex shader (the
+ * planes are ignored) and polygonMode is left to the driver. The driver never
+ * sees ClipDistance / CullDistance; the pipeline is never refused for this.
  */
 static void
 rewrite_shaders(struct wrapper_device *device, struct wrapper_emu_rewrite *rw,
@@ -762,6 +903,8 @@ rewrite_shaders(struct wrapper_device *device, struct wrapper_emu_rewrite *rw,
    int vs = -1, fs = -1;
    bool extra_stage = false;
    uint32_t prim = 0;
+   /* what this pipeline got; added to `rw` once the rewrite is committed */
+   uint32_t c_clip = 0, c_clip_drop = 0, c_cull = 0, c_cull_drop = 0, c_fill = 0;
 
    for (uint32_t i = 0; i < info->stageCount; i++) {
       switch (info->pStages[i].stage) {
@@ -774,20 +917,23 @@ rewrite_shaders(struct wrapper_device *device, struct wrapper_emu_rewrite *rw,
       case VK_SHADER_STAGE_GEOMETRY_BIT:
       case VK_SHADER_STAGE_TESSELLATION_CONTROL_BIT:
       case VK_SHADER_STAGE_TESSELLATION_EVALUATION_BIT:
-         extra_stage = true;   /* only vertex (+ fragment) pipelines are rewritten */
+         extra_stage = true;
          break;
       default:
          break;
       }
    }
-   /* nothing is rasterized: clipping, culling and polygon mode can't be seen */
-   if (vs < 0 || extra_stage || (rs && rs->rasterizerDiscardEnable))
+   if (vs < 0)
       return;
 
    vs_name = info->pStages[vs].pName;
    vss = shader_lookup(device, info->pStages[vs].module);
    if (!vss || !shader_vs_info(device, vss, vs_name, &vi))
       return;
+
+   /* the exact emulations are written for a plain vertex (+ fragment) pipeline
+    * that rasterizes */
+   const bool plain = !extra_stage && !(rs && rs->rasterizerDiscardEnable);
 
    if (info->pInputAssemblyState && !has_dynamic_state(info, VK_DYNAMIC_STATE_PRIMITIVE_TOPOLOGY)) {
       switch (info->pInputAssemblyState->topology) {
@@ -814,57 +960,77 @@ rewrite_shaders(struct wrapper_device *device, struct wrapper_emu_rewrite *rw,
    if (emu->cull_distance && vi.cull_unknown)
       EMU_LOG_ONCE("cull distance: unsupported BuiltIn type, skipping emulation");
 
-   const bool want_clip = emu->clip_distance && !vi.clip_unknown &&
-                          vi.has_clip && vi.clip_count > 0 && fs >= 0;
-   const bool want_cull = emu->cull_distance && device->emu_gs &&
-                          !vi.cull_unknown && vi.has_cull &&
-                          vi.cull_count > 0 && prim != 0;
-   const bool want_fill = emu->fill_mode && device->emu_gs && prim == 3 &&
+   const bool has_clip = emu->clip_distance && !vi.clip_unknown &&
+                         vi.has_clip && vi.clip_count > 0;
+   const bool has_cull = emu->cull_distance && !vi.cull_unknown &&
+                         vi.has_cull && vi.cull_count > 0;
+   const bool want_fill = emu->fill_mode && device->emu_gs && plain && prim == 3 &&
                           (app_polygon_mode == VK_POLYGON_MODE_LINE ||
                            app_polygon_mode == VK_POLYGON_MODE_POINT) &&
                           !has_dynamic_state(info, VK_DYNAMIC_STATE_POLYGON_MODE_EXT);
-   if (!want_clip && !want_cull && !want_fill)
+   if (!has_clip && !has_cull && !want_fill)
       return;
 
    vsc.code = vss->code;
    vsc.size = vss->size;
 
    /* ---- 1. clip distance ---- */
-   if (want_clip) {
-      uint32_t *vcode = NULL, *fcode = NULL;
-      size_t vsize = 0, fsize = 0;
-      uint32_t loc, budget;
+   if (has_clip) {
+      bool done = false;
 
-      fss = shader_lookup(device, info->pStages[fs].module);
-      if (!fss || !wrapper_spv_analyze(fss->code, fss->size, WSPV_FRAGMENT,
-                                       info->pStages[fs].pName, &fi) || !fi.found) {
-         EMU_LOG_ONCE("clip distance: fragment shader unknown, keeping the plain pipeline");
-      } else if (vi.slots_end == WSPV_SLOTS_UNKNOWN || fi.slots_end == WSPV_SLOTS_UNKNOWN) {
-         EMU_LOG_ONCE("clip distance: shader interface not understood, keeping the plain pipeline");
+      if (!plain || fs < 0) {
+         EMU_LOG_ONCE("clip distance: %s, the clip planes are ignored for it",
+                      fs < 0 ? "pipeline without fragment shader" :
+                               "pipeline with geometry / tessellation stages or rasterizer discard");
       } else {
-         loc = MAX2(vi.slots_end, fi.slots_end);
-         budget = MIN2(lim->maxVertexOutputComponents, lim->maxFragmentInputComponents) / 4;
-         if (loc + vi.clip_count > budget) {
-            EMU_LOG_ONCE("clip distance: no room for %u more varyings (%u used, %u available)",
-                         vi.clip_count, loc, budget);
-         } else if (!wrapper_spv_lower_clip_vs(vss->code, vss->size, vs_name, loc,
-                                               &vcode, &vsize) ||
-                    !wrapper_spv_lower_clip_fs(fss->code, fss->size, info->pStages[fs].pName,
-                                               vi.clip_count, loc, &fcode, &fsize)) {
-            EMU_LOG_ONCE("clip distance: shader pattern not supported, keeping the plain pipeline");
-            if (vcode)
-               wrapper_spv_free(vcode);
-            if (fcode)
-               wrapper_spv_free(fcode);
+         uint32_t *vcode = NULL, *fcode = NULL;
+         size_t vsize = 0, fsize = 0;
+         uint32_t loc, budget;
+
+         fss = shader_lookup(device, info->pStages[fs].module);
+         if (!fss || !wrapper_spv_analyze(fss->code, fss->size, WSPV_FRAGMENT,
+                                          info->pStages[fs].pName, &fi) || !fi.found) {
+            EMU_LOG_ONCE("clip distance: fragment shader unknown, the clip planes are ignored");
+         } else if (vi.slots_end == WSPV_SLOTS_UNKNOWN || fi.slots_end == WSPV_SLOTS_UNKNOWN) {
+            EMU_LOG_ONCE("clip distance: shader interface not understood, the clip planes are ignored");
          } else {
-            stage_replace(&vsc, vcode, vsize);
-            stage_replace(&fsc, fcode, fsize);
+            loc = MAX2(vi.slots_end, fi.slots_end);
+            budget = MIN2(lim->maxVertexOutputComponents, lim->maxFragmentInputComponents) / 4;
+            if (loc + vi.clip_count > budget) {
+               EMU_LOG_ONCE("clip distance: no room for %u more varyings (%u used, %u available), "
+                            "the clip planes are ignored", vi.clip_count, loc, budget);
+            } else if (!wrapper_spv_lower_clip_vs(vss->code, vss->size, vs_name, loc,
+                                                  &vcode, &vsize) ||
+                       !wrapper_spv_lower_clip_fs(fss->code, fss->size, info->pStages[fs].pName,
+                                                  vi.clip_count, loc, &fcode, &fsize)) {
+               EMU_LOG_ONCE("clip distance: shader pattern not supported, the clip planes are ignored");
+               if (vcode)
+                  wrapper_spv_free(vcode);
+               if (fcode)
+                  wrapper_spv_free(fcode);
+            } else {
+               stage_replace(&vsc, vcode, vsize);
+               stage_replace(&fsc, fcode, fsize);
+               done = true;
+               c_clip++;
+            }
          }
+      }
+
+      if (!done) {
+         if (stage_drop_distance(&vsc, vs_name, false))
+            c_clip_drop++;
+         else
+            EMU_LOG_ONCE("clip distance: the vertex shader's ClipDistance can not be removed, "
+                         "the pipeline is created as it is");
       }
    }
 
    /* ---- 2. geometry shader: cull distance and polygon mode ---- */
-   if ((want_cull || want_fill) && !vi.has_layer && !vi.has_viewport_index) {
+   bool cull_handled = !has_cull;     /* in the geometry shader, or dropped */
+
+   if ((has_cull || want_fill) && plain && device->emu_gs && prim != 0 &&
+       !vi.has_layer && !vi.has_viewport_index) {
       struct wrapper_spv_gs_params gp = {
          .in_prim = prim,
          .out_mode = want_fill ? (app_polygon_mode == VK_POLYGON_MODE_LINE ? WSPV_GS_WIRE
@@ -873,12 +1039,11 @@ rewrite_shaders(struct wrapper_device *device, struct wrapper_emu_rewrite *rw,
          .cull_location = WSPV_GS_NO_CULL,
          .cull_count = 0,
          .shader_int16 = device->vk.enabled_features.shaderInt16,
- .shader_int64 = device->vk.enabled_features.shaderInt64,
- .shader_float16 = device->vk.enabled_features.shaderFloat16,
- .shader_float64 = device->vk.enabled_features.shaderFloat64,
- .storage_input_output16 =
-    device->vk.enabled_features.storageInputOutput16,
- .forward_point_size = device->emu_gs_point_size,
+         .shader_int64 = device->vk.enabled_features.shaderInt64,
+         .shader_float16 = device->vk.enabled_features.shaderFloat16,
+         .shader_float64 = device->vk.enabled_features.shaderFloat64,
+         .storage_input_output16 = device->vk.enabled_features.storageInputOutput16,
+         .forward_point_size = device->emu_gs_point_size,
       };
       struct wrapper_spv_stage_info cur;
       const struct stage_code *gs_vs = &vsc;
@@ -888,7 +1053,7 @@ rewrite_shaders(struct wrapper_device *device, struct wrapper_emu_rewrite *rw,
       if (!wrapper_spv_analyze(vsc.code, vsc.size, WSPV_VERTEX, vs_name, &cur) || !cur.found ||
           cur.slots_end == WSPV_SLOTS_UNKNOWN) {
          EMU_LOG_ONCE("geometry shader emulation: vertex shader interface not understood");
-         goto commit;
+         goto gs_done;
       }
 
       /* what a geometry shader would have to carry per vertex */
@@ -898,10 +1063,10 @@ rewrite_shaders(struct wrapper_device *device, struct wrapper_emu_rewrite *rw,
           out_comps * out_vertices > lim->maxGeometryTotalOutputComponents) {
          EMU_LOG_ONCE("geometry shader emulation: %u components x %u vertices exceed the geometry limits",
                       out_comps, out_vertices);
-         goto commit;
+         goto gs_done;
       }
 
-      if (want_cull) {
+      if (has_cull) {
          /* the cull varying only travels from the vertex shader to the geometry
           * shader (it is not forwarded), so it only has to clear the vertex
           * shader's own outputs -- the clip varyings included */
@@ -922,10 +1087,19 @@ rewrite_shaders(struct wrapper_device *device, struct wrapper_emu_rewrite *rw,
             gp.cull_count = cur.cull_count;
             gs_vs = &vs_cull;
          }
+
+         /* no cull varying: the cull distance goes (the wireframe geometry
+          * shader below can not forward the builtin) */
+         if (gs_vs == &vsc) {
+            cull_handled = stage_drop_distance(&vsc, vs_name, true);
+            if (!cull_handled)
+               goto gs_done;
+            c_cull_drop++;
+         }
       }
 
       if (gp.cull_location == WSPV_GS_NO_CULL && !want_fill)
-         goto commit;               /* cull was the only reason and it could not be done */
+         goto gs_done;
 
       {
          uint32_t *gcode = NULL;
@@ -941,12 +1115,25 @@ rewrite_shaders(struct wrapper_device *device, struct wrapper_emu_rewrite *rw,
             if (gs_vs == &vs_cull) {           /* the vertex shader now exports the cull varying */
                stage_replace(&vsc, vs_cull.owned, vs_cull.size);
                vs_cull.owned = NULL;
+               cull_handled = true;
+               c_cull++;
             }
+            if (want_fill)
+               c_fill++;
          }
       }
    }
 
-commit:
+gs_done:
+   /* the cull distance did not make it into a geometry shader: drop it */
+   if (!cull_handled) {
+      if (stage_drop_distance(&vsc, vs_name, true))
+         c_cull_drop++;
+      else
+         EMU_LOG_ONCE("cull distance: the vertex shader's CullDistance can not be removed, "
+                      "the pipeline is created as it is");
+   }
+
    if (!vsc.changed && !fsc.changed && !gsc.changed)
       goto out;
 
@@ -973,6 +1160,11 @@ commit:
       info->stageCount++;
    }
    info->pStages = stages;
+   rw->n_clip += c_clip;
+   rw->n_clip_dropped += c_clip_drop;
+   rw->n_cull += c_cull;
+   rw->n_cull_dropped += c_cull_drop;
+   rw->n_fill += c_fill;
 
 out:
    if (vsc.owned)
@@ -1008,6 +1200,7 @@ wrapper_emu_rewrite_graphics(struct wrapper_device *device, uint32_t count,
                              struct wrapper_emu_rewrite *rw)
 {
    const struct wrapper_emu *emu = &device->emu;
+   uint32_t changed = 0;
 
    memset(rw, 0, sizeof(*rw));
 
@@ -1043,7 +1236,16 @@ wrapper_emu_rewrite_graphics(struct wrapper_device *device, uint32_t count,
          memcpy(rw->infos, infos, count * sizeof(*infos));
       }
       rw->infos[i] = info;
+      changed++;
    }
+
+   if (rw->n_clip || rw->n_clip_dropped || rw->n_cull || rw->n_cull_dropped || rw->n_fill ||
+       rw->n_depth_clamp || rw->n_viewports)
+      WRAPPER_LOG(info, "Pipeline rewrite (%u of %u): clipDistance lowered %u / ignored %u, "
+                        "cullDistance geometry shader %u / ignored %u, polygonMode geometry shader %u, "
+                        "depthClamp %u, viewport clamp %u",
+                  changed, count, rw->n_clip, rw->n_clip_dropped, rw->n_cull, rw->n_cull_dropped,
+                  rw->n_fill, rw->n_depth_clamp, rw->n_viewports);
 
    return rw->infos ? rw->infos : infos;
 }
@@ -1069,8 +1271,8 @@ wrapper_emu_rewrite_free(struct wrapper_device *device, struct wrapper_emu_rewri
 
 /* ------------------------------------------------- viewport / scissor cmds */
 
-/* A driver with a real multiViewport (feature and maxViewports > 1) gets every
- * viewport / scissor call untouched. Where the wrapper stands in for it
+/* A driver with a real multiViewport (feature and maxViewports >=
+ * WRAPPER_CONFIG_NATIVE_MIN_VIEWPORTS) gets every viewport / scissor call untouched. Where the wrapper stands in for it
  * (device->emu.multi_viewport) only viewport 0 / scissor 0 reaches the driver:
  * a call that does not start at 0 is dropped, a longer array is cut to one entry. */
 VKAPI_ATTR void VKAPI_CALL

@@ -36,7 +36,7 @@ enum : uint32_t {
 };
 enum : uint32_t { DecBuiltIn = 11, DecLocation = 30 };
 enum : uint32_t { BiClipDistance = 3, BiCullDistance = 4, BiLayer = 9, BiViewportIndex = 10 };
-enum : uint32_t { StInput = 1, StOutput = 3 };
+enum : uint32_t { StInput = 1, StOutput = 3, StPrivate = 6 };
 enum : uint32_t {
    CapFloat16 = 9,
    CapFloat64 = 10,
@@ -484,6 +484,17 @@ struct Pending {
       }
       return id;
    }
+   /* OpConstantNull: the result type comes first, then the result id */
+   uint32_t null_const(uint32_t type)
+   {
+      for (const std::vector<Inst> *src : {&m.v, &list})
+         for (const Inst &in : *src)
+            if (in.op == 46 && in.w.size() == 2 && in.w[0] == type)
+               return in.w[1];
+      uint32_t id = m.new_id();
+      list.push_back(Inst(46, {type, id}));
+      return id;
+   }
    uint32_t const_f32(float f)
    {
       uint32_t bits;
@@ -773,6 +784,133 @@ analyze_module(const Module &m, uint32_t model, const char *name, wrapper_spv_st
 
 /* ------------------------------------------------------------ VS lowering */
 
+/* index of the first interface id of an OpEntryPoint (model, id, name, ids...) */
+static size_t
+entry_iface_start(const Inst &ep)
+{
+   size_t j = 2;
+   bool done = false;
+
+   while (j < ep.w.size() && !done) {
+      for (int b = 0; b < 4; b++)
+         if (!((ep.w[j] >> (8 * b)) & 0xff)) {
+            done = true;
+            break;
+         }
+      j++;
+   }
+   return j;
+}
+
+/*
+ * A standalone Output builtin variable becomes a Private one: the stores in the
+ * shader stay valid, nothing is exported any more. Access chains into the
+ * variable change their result pointer type with it. Before SPIR-V 1.4 only
+ * Input / Output variables are interface variables, from 1.4 on every global
+ * variable the entry point uses has to be listed.
+ */
+static bool
+output_builtin_to_private(Module &m, uint32_t var, uint32_t builtin)
+{
+   VarInfo vi;
+
+   if (!m.var_info(var, vi) || vi.storage != StOutput || !m.defs.count(var))
+      return false;
+
+   Pending P(m);
+   std::unordered_set<uint32_t> derived;     /* the variable and pointers made from it */
+   std::vector<size_t> chains;
+
+   derived.insert(var);
+   for (size_t i = 0; i < m.v.size(); i++) {
+      const Inst &in = m.v[i];
+
+      if ((in.op == OpAccessChain_ || in.op == OpInBoundsAccessChain_) && in.w.size() >= 4) {
+         if (derived.count(in.w[2])) {
+            derived.insert(in.w[1]);
+            chains.push_back(i);
+         }
+      } else if ((in.op == OpPtrAccessChain_ || in.op == OpInBoundsPtrAccessChain_) &&
+                 in.w.size() >= 4) {
+         if (derived.count(in.w[2]))
+            return false;
+      } else if (in.op == OpCopyMemory_ || in.op == OpCopyMemorySized_) {
+         for (size_t a = 0; a < 2 && a < in.w.size(); a++)
+            if (derived.count(in.w[a]))
+               return false;
+      } else if (in.op == OpCopyObject_ && in.w.size() >= 3) {
+         if (derived.count(in.w[2]))
+            return false;
+      } else if (in.op == OpSelect_ && in.w.size() >= 5) {
+         if (derived.count(in.w[3]) || derived.count(in.w[4]))
+            return false;
+      } else if (in.op == OpPhi_ && in.w.size() >= 4) {
+         for (size_t a = 2; a + 1 < in.w.size(); a += 2)
+            if (derived.count(in.w[a]))
+               return false;
+      } else if (in.op == OpReturnValue_ && !in.w.empty()) {
+         if (derived.count(in.w[0]))
+            return false;
+      } else if (in.op == OpFunctionCall_) {
+         for (size_t a = 3; a < in.w.size(); a++)
+            if (derived.count(in.w[a]))
+               return false;
+      }
+   }
+
+   for (size_t i : chains) {
+      Inst &in = m.v[i];
+      const Inst *pt = m.def(in.w[0]);
+
+      if (!pt || pt->op != OpTypePointer_ || pt->w.size() != 3 || pt->w[1] != StOutput)
+         return false;
+      in.w[0] = P.ptr(StPrivate, pt->w[2]);
+   }
+   if (m.id_exhausted || !P.commit())
+      return false;
+
+   /* the variable's own pointer type has to be defined in front of it */
+   const size_t vdef = m.defs[var];
+   uint32_t pp = 0;
+
+   for (size_t i = 0; i < vdef; i++) {
+      const Inst &in = m.v[i];
+      if (in.op == OpTypePointer_ && in.w.size() == 3 && in.w[1] == StPrivate &&
+          in.w[2] == vi.pointee)
+         pp = in.w[0];
+   }
+   if (!pp) {
+      pp = m.new_id();
+      if (!pp)
+         return false;
+      m.v.insert(m.v.begin() + vdef, Inst(OpTypePointer_, {pp, StPrivate, vi.pointee}));
+      m.index();
+   }
+
+   Inst &vin = m.v[m.defs[var]];
+   vin.w[0] = pp;
+   vin.w[2] = StPrivate;
+
+   const bool listed = m.hdr[1] >= 0x00010400;
+   std::vector<Inst> nv;
+   nv.reserve(m.v.size());
+   for (Inst &in : m.v) {
+      if (in.op == OpDecorate_ && in.w.size() >= 3 && in.w[0] == var &&
+          in.w[1] == DecBuiltIn && in.w[2] == builtin)
+         continue;
+      if (in.op == OpEntryPoint_ && !listed) {
+         const size_t first = entry_iface_start(in);
+         for (size_t k = in.w.size(); k > first; k--)
+            if (in.w[k - 1] == var)
+               in.w.erase(in.w.begin() + (k - 1));
+      }
+      nv.push_back(std::move(in));
+   }
+   m.v = std::move(nv);
+   m.index();
+   return !m.id_exhausted;
+}
+
 /*
  * Moves a builtin float array (ClipDistance/CullDistance) written by the
  * vertex shader to a plain Output float[N] variable at `loc`.
@@ -803,6 +941,10 @@ lower_builtin_vs(Module &m, const char *name, uint32_t builtin, uint32_t cap, ui
    Entry e;
    if (!m.find_entry(WSPV_VERTEX, name, e))
       return false;
+
+   /* WSPV_LOCATION_NONE: the distance is not exported, writes go to a private variable */
+   const bool drop = loc == WSPV_LOCATION_NONE;
+   const uint32_t out_storage = drop ? StPrivate : StOutput;
 
    uint32_t V = 0, S = 0, A = 0;
    int k = -1; /* -2: standalone variable */
@@ -869,6 +1011,15 @@ lower_builtin_vs(Module &m, const char *name, uint32_t builtin, uint32_t cap, ui
       }
    }
 
+   if (k == -2 && drop) {
+      if (!output_builtin_to_private(m, V, builtin))
+         return false;
+      m.drop_capability_if_unused(cap, builtin);
+      m.index();
+      transaction.committed = true;
+      return true;
+   }
+
    if (k == -2) {
       for (Inst &in : m.v) {
          if (in.op == OpDecorate_ && in.w.size() >= 3 && in.w[0] == V &&
@@ -920,7 +1071,7 @@ lower_builtin_vs(Module &m, const char *name, uint32_t builtin, uint32_t cap, ui
 
    Pending P(m);
    const uint32_t SV = m.new_id();
-   const uint32_t PA = P.ptr(StOutput, A);
+   const uint32_t PA = P.ptr(out_storage, A);
    uint32_t PF = 0;
 
    std::vector<char> erase(m.v.size(), 0);
@@ -958,7 +1109,7 @@ lower_builtin_vs(Module &m, const char *name, uint32_t builtin, uint32_t cap, ui
             replace[i] = {Inst(OpStore_, {SV, in.w[1]})};
          } else if (idx.size() == 2) {
             if (!PF)
-               PF = P.ptr(StOutput, elemT);
+               PF = P.ptr(out_storage, elemT);
             uint32_t t = m.new_id();
             replace[i] = {Inst(OpAccessChain_, {PF, t, SV, idx[1]}), Inst(OpStore_, {t, in.w[1]})};
          } else {
@@ -1096,14 +1247,15 @@ lower_builtin_vs(Module &m, const char *name, uint32_t builtin, uint32_t cap, ui
       }
    }
 
-   annotations.push_back(Inst(OpDecorate_, {SV, DecLocation, loc}));
+   if (!drop)
+      annotations.push_back(Inst(OpDecorate_, {SV, DecLocation, loc}));
 
    size_t annotation_at = m.annotation_end();
    m.v.insert(m.v.begin() + annotation_at,
               annotations.begin(), annotations.end());
 
    /* Add the new output variable with the other global declarations. */
-   P.list.push_back(Inst(OpVariable_, {PA, SV, StOutput}));
+   P.list.push_back(Inst(OpVariable_, {PA, SV, out_storage}));
 
    if (m.id_exhausted)
       return false;
@@ -1112,7 +1264,9 @@ lower_builtin_vs(Module &m, const char *name, uint32_t builtin, uint32_t cap, ui
 
    if (!m.find_entry(WSPV_VERTEX, name, e))
       return false;
-   m.v[e.inst].w.push_back(SV);
+   /* a Private variable is part of the interface from SPIR-V 1.4 on only */
+   if (!drop || m.hdr[1] >= 0x00010400)
+      m.v[e.inst].w.push_back(SV);
 
    /*
     * The original struct must no longer describe a live interface variable.
@@ -1256,14 +1410,9 @@ lower_clip_fs_module(Module &m, const char *name, uint32_t count, uint32_t loc)
          any = o;
       }
    }
-   const uint32_t killL = m.new_id(), contL = m.new_id();
-   code.push_back(Inst(OpSelectionMerge_, {contL, 0}));
-   code.push_back(Inst(OpBranchConditional_, {any, killL, contL}));
-   code.push_back(Inst(OpLabel_, {killL}));
-   code.push_back(Inst(OpKill_, {}));
-   code.push_back(Inst(OpLabel_, {contL}));
+   const uint32_t newL = m.new_id(), killL = m.new_id();
 
-   /* find the first block of the entry function, skip its OpVariables */
+   /* find the first block of the entry function */
    size_t fi = m.v.size();
    for (size_t k = 0; k < m.v.size(); k++)
       if (m.v[k].op == OpFunction_ && m.v[k].w.size() >= 2 && m.v[k].w[1] == e.func) {
@@ -1272,16 +1421,38 @@ lower_clip_fs_module(Module &m, const char *name, uint32_t count, uint32_t loc)
       }
    if (fi == m.v.size())
       return false;
-   size_t at = fi + 1;
-   while (at < m.v.size() && m.v[at].op == 55) /* OpFunctionParameter */
-      at++;
-   if (at >= m.v.size() || m.v[at].op != OpLabel_)
+   size_t label_at = fi + 1;
+   while (label_at < m.v.size() && m.v[label_at].op == 55) /* OpFunctionParameter */
+      label_at++;
+   if (label_at >= m.v.size() || m.v[label_at].op != OpLabel_ ||
+       m.v[label_at].w.size() != 1)
       return false;
-   at++;
-   while (at < m.v.size() && m.v[at].op == OpVariable_)
-      at++;
+   const uint32_t orig_label = m.v[label_at].w[0];
+   const size_t vars_begin = label_at + 1;
+   size_t vars_end = vars_begin;
+   while (vars_end < m.v.size() && m.v[vars_end].op == OpVariable_)
+      vars_end++;
 
-   m.v.insert(m.v.begin() + at, code.begin(), code.end());
+   /*
+    * The check goes into a NEW first block (the function's OpVariables move
+    * there, they must stay at the top of the first block); the old first block
+    * keeps its label and becomes the block that follows the check. An OpPhi
+    * further down that names the old first block as its predecessor -- a loop
+    * right behind the entry, as optimised shaders have -- therefore stays
+    * correct: splitting the old block would have left that phi pointing at a
+    * block that no longer branches to the loop header.
+    */
+   std::vector<Inst> head;
+   head.push_back(Inst(OpLabel_, {newL}));
+   head.insert(head.end(), m.v.begin() + vars_begin, m.v.begin() + vars_end);
+   head.insert(head.end(), code.begin(), code.end());
+   head.push_back(Inst(OpSelectionMerge_, {orig_label, 0}));
+   head.push_back(Inst(OpBranchConditional_, {any, killL, orig_label}));
+   head.push_back(Inst(OpLabel_, {killL}));
+   head.push_back(Inst(OpKill_, {}));
+
+   m.v.erase(m.v.begin() + vars_begin, m.v.begin() + vars_end);
+   m.v.insert(m.v.begin() + label_at, head.begin(), head.end());
    m.index();
    if (m.id_exhausted)
       return false;
@@ -1316,7 +1487,6 @@ enum : uint32_t {
    DecRelaxedPrecision = 0,
 };
 enum : uint32_t { BiPosition = 0, BiPointSize = 1, BiPrimitiveId = 7 };
-enum : uint32_t { StPrivate = 6 };
 enum : uint32_t {
    CapShader = 1, CapGeometry = 2, CapMultiViewport = 57, CapShaderLayer = 69,
    CapShaderViewportIndex = 70, CapGeometryPointSize = 24,
@@ -1325,7 +1495,7 @@ enum : uint32_t {
 enum : uint32_t {
    ExecInvocations = 0, ExecOutputVertices = 26, ExecOutputPoints = 27,
    ExecOutputLineStrip = 28, ExecOutputTriangleStrip = 29,
-   ExecInputPoints = 19, ExecInputLines = 21, ExecInputTriangles = 22,
+   ExecInputPoints = 19, ExecInputLines = 20, ExecInputTriangles = 22,
 };
 enum : uint32_t { ModelGeometry = 3 };
 
@@ -2259,6 +2429,326 @@ strip_viewport_index_gs(Module &m, const char *name)
    return true;
 }
 
+
+/* ---------------------------------------------- robustBufferAccess2 guard */
+
+/*
+ * robustBufferAccess2 on top of the driver's robustBufferAccess.
+ *
+ * What the GPU this wrapper targets already does (probed): a read past the end
+ * of a buffer returns zero. What it does not do: a WRITE or an ATOMIC past the
+ * end of the descriptor range is discarded -- it lands in whatever follows the
+ * range in the same VkBuffer. The strict version says such an access is dropped
+ * and an out-of-range atomic returns zero.
+ *
+ * The array at the end of every structured / raw buffer a D3D translation layer
+ * declares (OpTypeRuntimeArray) gets its element count from the descriptor, so
+ * the check is exact:
+ *
+ *      len = OpArrayLength %ssbo member
+ *      in  = OpULessThan index len
+ *      if (in) { the store / the atomic }      (an atomic's result: phi with 0)
+ *
+ * Everything else is left as the application wrote it and counted as skipped:
+ * fixed-size members (no length to compare with), arrays of buffer descriptors,
+ * pointers that can not be followed back to a variable, an index that is not 32
+ * bits wide, and a block that is a loop header (the loop merge has to stay in
+ * the header block).
+ */
+
+enum : uint32_t {
+   GOpTypeRuntimeArray = 29,
+   GOpArrayLength = 68,
+   GOpBitcast = 124,
+   GOpULessThan = 176,
+   GOpAtomicLoad = 227, GOpAtomicStore = 228, GOpAtomicFirstRmw = 229, GOpAtomicLast = 242,
+   GOpLoopMerge = 246,
+   GStUniform = 2, GStStorageBuffer = 12,
+   GDecBufferBlock = 3,
+};
+
+struct GuardStats {
+   uint32_t stores = 0;     /* OpStore guarded                                */
+   uint32_t atomics = 0;    /* atomics guarded (including OpAtomicLoad/Store) */
+   uint32_t skipped = 0;    /* writes to a storage buffer left as they were   */
+};
+
+/* Type of an instruction's result, for the instructions an index can come from. */
+static bool
+value_result(const Inst &in, uint32_t &id, uint32_t &type)
+{
+   const uint32_t op = in.op;
+   const bool typed =
+      op == 1 || op == 12 || (op >= 41 && op <= 52 && op != 47) || op == 55 ||
+      op == OpFunctionCall_ || op == OpVariable_ || op == 60 || op == OpLoad_ ||
+      (op >= 65 && op <= 70) || (op >= 77 && op <= 98 && op != 85) ||
+      (op >= 100 && op <= 217) || op == GOpAtomicLoad ||
+      (op >= GOpAtomicFirstRmw && op <= GOpAtomicLast) || op == OpPhi_;
+
+   if (!typed || in.w.size() < 2)
+      return false;
+   type = in.w[0];
+   id = in.w[1];
+   return true;
+}
+
+enum class Target { Other, Unsupported, Guardable };
+
+struct SsbTarget {
+   uint32_t var;      /* the storage buffer OpVariable              */
+   uint32_t member;   /* member index of its runtime array          */
+   uint32_t index;    /* id of the element index                    */
+};
+
+/* 0: not a storage buffer, 1: a storage buffer block, 2: an array of them */
+static int
+ssbo_variable_kind(const Module &m, uint32_t var)
+{
+   VarInfo vi;
+   uint32_t t;
+   bool arrayed = false;
+
+   if (!m.var_info(var, vi))
+      return 0;
+   t = vi.pointee;
+   for (int depth = 0; depth < 4; depth++) {
+      const Inst *d = m.def(t);
+      if (!d)
+         return 0;
+      if (d->op == OpTypeArray_ || d->op == GOpTypeRuntimeArray) {
+         if (d->w.size() < 2)
+            return 0;
+         t = d->w[1];
+         arrayed = true;
+         continue;
+      }
+      break;
+   }
+   const Inst *st = m.def(t);
+   if (!st || st->op != OpTypeStruct_)
+      return 0;
+   if (!(vi.storage == GStStorageBuffer ||
+         (vi.storage == GStUniform && m.decor(t, GDecBufferBlock))))
+      return 0;
+   return arrayed ? 2 : 1;
+}
+
+/* Follows `ptr` through access chains to its variable. For a storage buffer
+ * whose indices start [runtime-array member, element, ...] fills `out`. */
+static Target
+classify_target(const Module &m, uint32_t ptr, SsbTarget &out)
+{
+   std::vector<const Inst *> chains;   /* outermost first */
+   uint32_t cur = ptr;
+
+   for (;;) {
+      const Inst *d = m.def(cur);
+      if (!d)
+         return Target::Other;
+      if (d->op == OpVariable_)
+         break;
+      if ((d->op != OpAccessChain_ && d->op != OpInBoundsAccessChain_) ||
+          d->w.size() < 4 || chains.size() >= 8)
+         return Target::Other;
+      chains.push_back(d);
+      cur = d->w[2];
+   }
+
+   const int kind = ssbo_variable_kind(m, cur);
+   if (kind == 0)
+      return Target::Other;
+   if (kind == 2 || chains.empty())
+      return Target::Unsupported;
+
+   std::vector<uint32_t> idx;
+   for (size_t k = chains.size(); k-- > 0;)
+      idx.insert(idx.end(), chains[k]->w.begin() + 3, chains[k]->w.end());
+   if (idx.size() < 2)
+      return Target::Unsupported;
+
+   uint32_t member;
+   if (!m.const_u32(idx[0], member))
+      return Target::Unsupported;
+
+   VarInfo vi;
+   if (!m.var_info(cur, vi))
+      return Target::Other;
+   const Inst *st = m.def(vi.pointee);
+   if (!st || st->op != OpTypeStruct_ || member + 2 != st->w.size())
+      return Target::Unsupported;      /* the runtime array is the last member */
+   const Inst *mt = m.def(st->w[1 + member]);
+   if (!mt || mt->op != GOpTypeRuntimeArray)
+      return Target::Unsupported;
+
+   out.var = cur;
+   out.member = member;
+   out.index = idx[1];
+   return Target::Guardable;
+}
+
+static bool
+guard_buffer_writes(Module &m, GuardStats &stats)
+{
+   std::unordered_map<uint32_t, uint32_t> vtype;
+   std::unordered_set<uint32_t> loop_header;
+
+   {
+      uint32_t label = 0;
+      for (const Inst &in : m.v) {
+         uint32_t id, ty;
+         if (value_result(in, id, ty))
+            vtype[id] = ty;
+         if (in.op == OpLabel_ && !in.w.empty())
+            label = in.w[0];
+         else if (in.op == GOpLoopMerge)
+            loop_header.insert(label);
+      }
+   }
+
+   /* 0: not a 32-bit integer, 1: unsigned, 2: signed */
+   auto int32_index = [&](uint32_t id) {
+      auto it = vtype.find(id);
+      if (it == vtype.end())
+         return 0;
+      const Inst *t = m.def(it->second);
+      if (!t || t->op != OpTypeInt_ || t->w.size() != 3 || t->w[1] != 32)
+         return 0;
+      return t->w[2] ? 2 : 1;
+   };
+
+   Pending pend(m);
+   std::vector<Inst> nv;
+   nv.reserve(m.v.size() + 64);
+
+   std::unordered_map<uint32_t, uint32_t> tail;   /* block label -> label of the block that now ends it */
+   std::unordered_set<size_t> own_phi;            /* the phis made here, by position in nv              */
+   uint32_t u32 = 0, boolean = 0;
+   size_t fn_begin = 0;
+   uint32_t cur_label = 0, orig_label = 0;
+   bool in_fn = false;
+
+   for (size_t k = 0; k < m.v.size(); k++) {
+      const Inst &in = m.v[k];
+
+      if (in.op == OpFunction_) {
+         in_fn = true;
+         fn_begin = nv.size();
+         tail.clear();
+         cur_label = orig_label = 0;
+         nv.push_back(in);
+         continue;
+      }
+      if (in.op == OpFunctionEnd_) {
+         /* a block that was split ends in a later block: the phis that name it
+          * as a parent now come from there */
+         if (!tail.empty()) {
+            for (size_t q = fn_begin; q < nv.size(); q++) {
+               Inst &p = nv[q];
+               if (p.op != OpPhi_ || own_phi.count(q))
+                  continue;
+               for (size_t j = 3; j < p.w.size(); j += 2) {
+                  auto it = tail.find(p.w[j]);
+                  if (it != tail.end())
+                     p.w[j] = it->second;
+               }
+            }
+         }
+         own_phi.clear();
+         in_fn = false;
+         nv.push_back(in);
+         continue;
+      }
+      if (!in_fn) {
+         nv.push_back(in);
+         continue;
+      }
+      if (in.op == OpLabel_ && !in.w.empty()) {
+         cur_label = orig_label = in.w[0];
+         nv.push_back(in);
+         continue;
+      }
+
+      const bool is_store = in.op == OpStore_;
+      const bool is_atomic = in.op == GOpAtomicLoad || in.op == GOpAtomicStore ||
+                             (in.op >= GOpAtomicFirstRmw && in.op <= GOpAtomicLast);
+      if (!is_store && !is_atomic) {
+         nv.push_back(in);
+         continue;
+      }
+
+      /* OpStore and OpAtomicStore name the pointer first, the others have a
+       * result type and id in front of it */
+      const bool has_result = is_atomic && in.op != GOpAtomicStore;
+      const size_t ppos = has_result ? 2 : 0;
+      SsbTarget tg = { 0, 0, 0 };
+      Target kind = in.w.size() > ppos ? classify_target(m, in.w[ppos], tg) : Target::Other;
+
+      if (kind == Target::Other) {
+         nv.push_back(in);
+         continue;
+      }
+      const int index_kind = kind == Target::Guardable ? int32_index(tg.index) : 0;
+      if (kind == Target::Unsupported || !cur_label ||
+          loop_header.count(orig_label) || !index_kind) {
+         stats.skipped++;
+         nv.push_back(in);
+         continue;
+      }
+
+      if (!u32)
+         u32 = pend.type_u32();
+      if (!boolean)
+         boolean = pend.type_bool();
+      const uint32_t null_id = has_result ? pend.null_const(in.w[0]) : 0;
+      const uint32_t len = m.new_id(), inside = m.new_id();
+      const uint32_t do_label = m.new_id(), cont_label = m.new_id();
+      const uint32_t res2 = has_result ? m.new_id() : 0;
+      const uint32_t as_unsigned = index_kind == 2 ? m.new_id() : tg.index;
+      if (m.id_exhausted || !u32 || !boolean)
+         return false;
+
+      const uint32_t head = cur_label;
+      /* the comparison is unsigned, so a negative index is simply "too big";
+       * the operands get the same type to keep strict validators happy */
+      if (index_kind == 2)
+         nv.push_back(Inst(GOpBitcast, {u32, as_unsigned, tg.index}));
+      nv.push_back(Inst(GOpArrayLength, {u32, len, tg.var, tg.member}));
+      nv.push_back(Inst(GOpULessThan, {boolean, inside, as_unsigned, len}));
+      nv.push_back(Inst(OpSelectionMerge_, {cont_label, 0}));
+      nv.push_back(Inst(OpBranchConditional_, {inside, do_label, cont_label}));
+      nv.push_back(Inst(OpLabel_, {do_label}));
+      if (has_result) {
+         Inst moved = in;
+         moved.w[1] = res2;
+         nv.push_back(std::move(moved));
+      } else {
+         nv.push_back(in);
+      }
+      nv.push_back(Inst(OpBranch_, {cont_label}));
+      nv.push_back(Inst(OpLabel_, {cont_label}));
+      if (has_result) {
+         own_phi.insert(nv.size());
+         nv.push_back(Inst(OpPhi_, {in.w[0], in.w[1], res2, do_label, null_id, head}));
+      }
+
+      cur_label = cont_label;
+      tail[orig_label] = cont_label;
+      if (is_store)
+         stats.stores++;
+      else
+         stats.atomics++;
+   }
+
+   if (stats.stores + stats.atomics == 0)
+      return !m.id_exhausted;          /* nothing to change: the module stays as it is */
+
+   m.v = std::move(nv);
+   m.index();
+   if (!pend.commit())
+      return false;
+   return !m.id_exhausted;
+}
+
 } /* namespace */
 
 /* ------------------------------------------------------------------ C API */
@@ -2374,6 +2864,10 @@ wrapper_spv_scan(const uint32_t *code, size_t size_bytes)
             flags |= WSPV_SCAN_CLIP_BUILTIN;
          else if (code[i + 3] == BiCullDistance)
             flags |= WSPV_SCAN_CULL_BUILTIN;
+      } else if (op == OpDecorate_ && wc >= 3 && code[i + 2] == 3 /* BufferBlock */) {
+         flags |= WSPV_SCAN_STORAGE_BUFFER;
+      } else if (op == OpTypePointer_ && wc == 4 && code[i + 2] == 12 /* StorageBuffer */) {
+         flags |= WSPV_SCAN_STORAGE_BUFFER;
       } else if (op == OpMemberDecorate_ && wc >= 5 &&
                  code[i + 3] == DecBuiltIn) {
          if (code[i + 4] == BiClipDistance)
@@ -2418,5 +2912,29 @@ wrapper_spv_strip_viewport_index_gs(const uint32_t *code, size_t size_bytes,
    Module m;
    if (!m.parse(code, size_bytes / 4) || !strip_viewport_index_gs(m, entry))
       return false;
+   return emit(m, out, out_size_bytes);
+}
+
+extern "C" bool
+wrapper_spv_guard_buffer_writes(const uint32_t *code, size_t size_bytes,
+                                uint32_t **out, size_t *out_size_bytes,
+                                struct wrapper_spv_guard_stats *stats)
+{
+   GuardStats gs;
+
+   if (stats)
+      memset(stats, 0, sizeof(*stats));
+   if (!code || !out || (size_bytes & 3))
+      return false;
+   Module m;
+   if (!m.parse(code, size_bytes / 4) || !guard_buffer_writes(m, gs))
+      return false;
+   if (stats) {
+      stats->stores = gs.stores;
+      stats->atomics = gs.atomics;
+      stats->skipped = gs.skipped;
+   }
+   if (gs.stores + gs.atomics == 0)
+      return false;                  /* nothing to guard: keep the original */
    return emit(m, out, out_size_bytes);
 }

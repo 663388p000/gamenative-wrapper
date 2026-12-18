@@ -50,7 +50,14 @@ bool wrapper_spv_analyze(const uint32_t *code, size_t size_bytes,
  * float[N] output at `location` (smooth interpolation) and drops the
  * ClipDistance capability. On success *out is a malloc'ed copy of the new
  * module (free with wrapper_spv_free).
+ *
+ * location == WSPV_LOCATION_NONE: the distances are not exported at all, the
+ * stores go to a private variable (the planes are ignored). For a pipeline
+ * where the clipping can't be reproduced exactly: the driver never sees the
+ * capability it can not compile.
  */
+#define WSPV_LOCATION_NONE 0xffffffffu
+
 bool wrapper_spv_lower_clip_vs(const uint32_t *code, size_t size_bytes,
                                const char *entry, uint32_t location,
                                uint32_t **out, size_t *out_size_bytes);
@@ -122,6 +129,7 @@ bool wrapper_spv_make_gs(const uint32_t *code, size_t size_bytes,
 #define WSPV_SCAN_CULL_DISTANCE     (1u << 8)   /* CullDistance capability     */
 #define WSPV_SCAN_CLIP_BUILTIN      (1u << 9)   /* ClipDistance decoration     */
 #define WSPV_SCAN_CULL_BUILTIN      (1u << 10)  /* CullDistance decoration     */
+#define WSPV_SCAN_STORAGE_BUFFER    (1u << 11)  /* declares a storage buffer   */
 uint32_t wrapper_spv_scan(const uint32_t *code, size_t size_bytes);
 
 /* ShaderViewportIndexLayerEXT (+ its extension) -> ShaderViewportIndex /
@@ -135,6 +143,29 @@ bool wrapper_spv_translate_viewport_layer(const uint32_t *code, size_t size_byte
 bool wrapper_spv_strip_viewport_index_gs(const uint32_t *code, size_t size_bytes,
                                          const char *entry,
                                          uint32_t **out, size_t *out_size_bytes);
+
+/*
+ * robustBufferAccess2 for storage buffers, on top of the driver's
+ * robustBufferAccess (which already returns zero for a read past the end of a
+ * buffer). A store or an atomic whose index into the buffer's trailing runtime
+ * array lies at or beyond the array length (OpArrayLength) is skipped; an
+ * atomic then yields zero. Writes this can not express exactly (fixed-size
+ * members, arrays of descriptors, loop headers, ...) are left as they are and
+ * counted in `skipped`.
+ *
+ * Returns true only when a new module was produced (at least one write was
+ * guarded); false = keep the original (nothing to guard, or malformed).
+ * `stats` (optional) is filled either way.
+ */
+struct wrapper_spv_guard_stats {
+   uint32_t stores;    /* OpStore guarded                                   */
+   uint32_t atomics;   /* atomics guarded (OpAtomicLoad/Store included)     */
+   uint32_t skipped;   /* writes to a storage buffer left unguarded         */
+};
+
+bool wrapper_spv_guard_buffer_writes(const uint32_t *code, size_t size_bytes,
+                                     uint32_t **out, size_t *out_size_bytes,
+                                     struct wrapper_spv_guard_stats *stats);
 
 void wrapper_spv_free(uint32_t *p);
 

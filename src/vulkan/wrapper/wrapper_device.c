@@ -20,6 +20,7 @@
 #include "vk_util.h"
 #include "util/list.h"
 #include "util/simple_mtx.h"
+#include "wsi_common_entrypoints.h"
 
 const struct vk_device_extension_table wrapper_device_extensions =
 {

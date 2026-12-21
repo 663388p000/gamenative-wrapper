@@ -28,6 +28,11 @@ init_wrapper_logging(void);
 void                                                                         
 dump_shader_code(const uint32_t *code, size_t size);
 
+/* Same file naming as dump_shader_code(), with `tag` in place of "shader":
+ * the modules the emulation layer generates stay apart from the application's. */
+void
+dump_shader_code_tagged(const char *tag, const uint32_t *code, size_t size);
+
 int 
 get_wrapper_log_level(const char *option);
 

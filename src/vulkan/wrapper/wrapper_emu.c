@@ -395,8 +395,10 @@ wrapper_emu_patch_limits(const struct wrapper_physical_device *pdevice,
 struct wrapper_emu_shader {
    struct list_head link;
    VkShaderModule module;
-   uint32_t *code;      /* the application's SPIR-V, before any workaround */
+   uint32_t *code;      /* the application's SPIR-V, before any workaround; NULL for a fragment
+                         * shader that is only registered for its flags */
    size_t size;         /* bytes */
+   uint32_t scan_flags; /* wrapper_spv_scan() of the module */
    /* what wrapper_spv_analyze() says about the "main" vertex entry, once */
    bool vs_info_valid;
    bool vs_info_ok;
@@ -407,6 +409,14 @@ struct wrapper_emu_shader {
 #define EMU_LOG_ONCE(...) do { \
    static bool once_; \
    if (!once_) { once_ = true; WRAPPER_LOG(info, __VA_ARGS__); } \
+} while (0)
+
+/* the first `limit` times: for a message whose arguments differ from one
+ * pipeline to the next, where the first one alone does not tell the story */
+#define EMU_LOG_FIRST(limit, ...) do { \
+   static unsigned n_; \
+   if (__atomic_fetch_add(&n_, 1, __ATOMIC_RELAXED) < (limit)) \
+      WRAPPER_LOG(info, __VA_ARGS__); \
 } while (0)
 
 bool
@@ -497,24 +507,30 @@ wrapper_emu_add_shader(struct wrapper_device *device, VkShaderModule module,
    if (!device->shader_table || module == VK_NULL_HANDLE)
       return;
 
-   /* a rewrite starts from a vertex shader (clip / cull / wireframe) or, for
-    * clip distance, from the fragment shader that goes with it: nothing else
-    * is worth keeping */
+   /* A rewrite starts from a vertex shader (clip / cull / wireframe) or, for
+    * clip distance, from the fragment shader that goes with it. A fragment
+    * shader is also registered, without its code, for what the geometry
+    * shader of the rewrite has to know about it (does it read gl_PrimitiveID).
+    * Nothing else is worth keeping. */
    flags = wrapper_spv_scan(code, size_bytes);
-   if (!(flags & WSPV_SCAN_VERTEX) &&
-       !((flags & WSPV_SCAN_FRAGMENT) && device->emu.clip_distance))
+   const bool keep_code = (flags & WSPV_SCAN_VERTEX) ||
+                          ((flags & WSPV_SCAN_FRAGMENT) && device->emu.clip_distance);
+   if (!keep_code && !((flags & WSPV_SCAN_FRAGMENT) && device->emu_gs))
       return;
 
    s = calloc(1, sizeof(*s));
    if (!s)
       return;
-   s->code = malloc(size_bytes);
-   if (!s->code) {
-      free(s);
-      return;
+   if (keep_code) {
+      s->code = malloc(size_bytes);
+      if (!s->code) {
+         free(s);
+         return;
+      }
+      memcpy(s->code, code, size_bytes);
+      s->size = size_bytes;
    }
-   memcpy(s->code, code, size_bytes);
-   s->size = size_bytes;
+   s->scan_flags = flags;
    s->module = module;
 
    simple_mtx_lock(&device->shader_mutex);
@@ -724,10 +740,11 @@ rw_track_module(struct wrapper_emu_rewrite *rw, VkShaderModule m)
    return true;
 }
 
-/* A module for the driver out of SPIR-V the wrapper produced or kept. */
+/* A module for the driver out of SPIR-V the wrapper produced or kept. `tag`
+ * names it in the shader dump (WRAPPER_LOG_LEVEL=shader). */
 static bool
 rw_make_module(struct wrapper_device *device, struct wrapper_emu_rewrite *rw,
-               const uint32_t *code, size_t size, VkShaderModule *out)
+               const char *tag, const uint32_t *code, size_t size, VkShaderModule *out)
 {
    VkShaderModuleCreateInfo ci = { .sType = VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO };
    uint32_t *words = malloc(size);
@@ -740,11 +757,16 @@ rw_make_module(struct wrapper_device *device, struct wrapper_emu_rewrite *rw,
    wrapper_shader_driver_patch(device, words, &size);
    wrapper_emu_fixup_module(device, &words, &size);
 
+   if (WRAPPER_LOG_LEVEL(shader))
+      dump_shader_code_tagged(tag, words, size);
+
    ci.codeSize = size;
    ci.pCode = words;
    res = device->dispatch_table.CreateShaderModule(device->dispatch_handle, &ci, NULL, out);
    free(words);
    if (res != VK_SUCCESS) {
+      WRAPPER_LOG(error, "Pipeline rewrite: the driver refused the generated %s module (%d)",
+                  tag, (int)res);
       *out = VK_NULL_HANDLE;
       return false;
    }
@@ -874,6 +896,41 @@ stage_drop_distance(struct stage_code *vs, const char *entry, bool cull)
 }
 
 /*
+ * What the polygonMode geometry shader needs to cull faces the way the
+ * fixed-function stage would have: cullMode, frontFace and the orientation of
+ * the viewport. The three can be dynamic state; a value the pipeline does not
+ * carry is not guessed -- no face culling then -- except for the viewport of a
+ * D3D layer: DXVK and vkd3d always flip it (negative height) and set it
+ * dynamically.
+ */
+static void
+gs_face_state(const struct wrapper_device *device, const VkGraphicsPipelineCreateInfo *info,
+              struct wrapper_spv_gs_params *gp)
+{
+   const VkPipelineRasterizationStateCreateInfo *rs = info->pRasterizationState;
+   const VkPipelineViewportStateCreateInfo *vp = info->pViewportState;
+   const char *eng = device->physical->instance->vk.app_info.engine_name;
+   const bool d3d = eng && (strstr(eng, "DXVK") || strstr(eng, "vkd3d"));
+
+   gp->face_cull = WSPV_FACE_CULL_NONE;
+   gp->front_cw = false;
+   gp->flip_y = false;
+   if (!rs)
+      return;
+
+   if (!has_dynamic_state(info, VK_DYNAMIC_STATE_CULL_MODE) &&
+       !has_dynamic_state(info, VK_DYNAMIC_STATE_FRONT_FACE))
+      gp->face_cull = (uint32_t)rs->cullMode & WSPV_FACE_CULL_BOTH;
+   gp->front_cw = rs->frontFace == VK_FRONT_FACE_CLOCKWISE;
+
+   if (has_dynamic_state(info, VK_DYNAMIC_STATE_VIEWPORT) ||
+       has_dynamic_state(info, VK_DYNAMIC_STATE_VIEWPORT_WITH_COUNT))
+      gp->flip_y = d3d;
+   else if (vp && vp->pViewports && vp->viewportCount > 0)
+      gp->flip_y = vp->pViewports[0].height < 0.0f;
+}
+
+/*
  * The shader side of a pipeline:
  *
  *  1. clip distance      VS + FS lowered (vertex + fragment pipelines only)
@@ -935,7 +992,11 @@ rewrite_shaders(struct wrapper_device *device, struct wrapper_emu_rewrite *rw,
     * that rasterizes */
    const bool plain = !extra_stage && !(rs && rs->rasterizerDiscardEnable);
 
-   if (info->pInputAssemblyState && !has_dynamic_state(info, VK_DYNAMIC_STATE_PRIMITIVE_TOPOLOGY)) {
+   /* A dynamic topology has to stay in the class of the pipeline's own (point,
+    * line, triangle) unless the application enabled the unrestricted variant,
+    * which this wrapper does not offer: the class is all the geometry shader
+    * needs, list / strip / fan are the same triangles to it. */
+   if (info->pInputAssemblyState) {
       switch (info->pInputAssemblyState->topology) {
       case VK_PRIMITIVE_TOPOLOGY_POINT_LIST:
          prim = 1;
@@ -1031,6 +1092,17 @@ rewrite_shaders(struct wrapper_device *device, struct wrapper_emu_rewrite *rw,
 
    if ((has_cull || want_fill) && plain && device->emu_gs && prim != 0 &&
        !vi.has_layer && !vi.has_viewport_index) {
+      /* the geometry shader forwards gl_PrimitiveID only for a fragment shader
+       * that reads it (unknown fragment shader: forward it) */
+      bool fs_pid = true;
+      if (fs < 0) {
+         fs_pid = false;
+      } else {
+         struct wrapper_emu_shader *fsr = shader_lookup(device, info->pStages[fs].module);
+         if (fsr)
+            fs_pid = (fsr->scan_flags & WSPV_SCAN_PRIMITIVE_ID) != 0;
+      }
+
       struct wrapper_spv_gs_params gp = {
          .in_prim = prim,
          .out_mode = want_fill ? (app_polygon_mode == VK_POLYGON_MODE_LINE ? WSPV_GS_WIRE
@@ -1038,6 +1110,7 @@ rewrite_shaders(struct wrapper_device *device, struct wrapper_emu_rewrite *rw,
                                : WSPV_GS_PASS,
          .cull_location = WSPV_GS_NO_CULL,
          .cull_count = 0,
+         .forward_primitive_id = fs_pid,
          .shader_int16 = device->vk.enabled_features.shaderInt16,
          .shader_int64 = device->vk.enabled_features.shaderInt64,
          .shader_float16 = device->vk.enabled_features.shaderFloat16,
@@ -1050,9 +1123,12 @@ rewrite_shaders(struct wrapper_device *device, struct wrapper_emu_rewrite *rw,
       uint32_t out_vertices = gp.out_mode == WSPV_GS_WIRE ? 4 : prim;
       uint32_t out_comps;
 
+      if (want_fill)
+         gs_face_state(device, info, &gp);
+
       if (!wrapper_spv_analyze(vsc.code, vsc.size, WSPV_VERTEX, vs_name, &cur) || !cur.found ||
           cur.slots_end == WSPV_SLOTS_UNKNOWN) {
-         EMU_LOG_ONCE("geometry shader emulation: vertex shader interface not understood");
+         EMU_LOG_FIRST(8, "geometry shader emulation: vertex shader interface not understood");
          goto gs_done;
       }
 
@@ -1061,8 +1137,8 @@ rewrite_shaders(struct wrapper_device *device, struct wrapper_emu_rewrite *rw,
       if (out_vertices > lim->maxGeometryOutputVertices ||
           out_comps > lim->maxGeometryOutputComponents ||
           out_comps * out_vertices > lim->maxGeometryTotalOutputComponents) {
-         EMU_LOG_ONCE("geometry shader emulation: %u components x %u vertices exceed the geometry limits",
-                      out_comps, out_vertices);
+         EMU_LOG_FIRST(8, "geometry shader emulation: %u components x %u vertices exceed the geometry limits",
+                       out_comps, out_vertices);
          goto gs_done;
       }
 
@@ -1075,10 +1151,10 @@ rewrite_shaders(struct wrapper_device *device, struct wrapper_emu_rewrite *rw,
 
          budget = MIN2(lim->maxVertexOutputComponents, lim->maxGeometryInputComponents) / 4;
          if (loc + cur.cull_count > budget) {
-            EMU_LOG_ONCE("cull distance: no room for %u more varyings (%u used, %u available)",
-                         cur.cull_count, loc, budget);
+            EMU_LOG_FIRST(8, "cull distance: no room for %u more varyings (%u used, %u available)",
+                          cur.cull_count, loc, budget);
          } else if (!wrapper_spv_lower_cull_vs(vsc.code, vsc.size, vs_name, loc, &code, &size)) {
-            EMU_LOG_ONCE("cull distance: vertex shader pattern not supported");
+            EMU_LOG_FIRST(8, "cull distance: vertex shader pattern not supported");
          } else {
             vs_cull.code = code;
             vs_cull.size = size;
@@ -1106,8 +1182,12 @@ rewrite_shaders(struct wrapper_device *device, struct wrapper_emu_rewrite *rw,
          size_t gsize = 0;
 
          if (!wrapper_spv_make_gs(gs_vs->code, gs_vs->size, vs_name, &gp, &gcode, &gsize)) {
-            EMU_LOG_ONCE("geometry shader emulation: this vertex shader's outputs can not be forwarded "
-                         "(struct varyings, layer / viewport index)");
+            EMU_LOG_FIRST(8, "geometry shader emulation (%s): this vertex shader's outputs can not be "
+                             "forwarded (struct varyings, layer / viewport index, a clip / cull "
+                             "distance it writes)",
+                          want_fill ? (gp.out_mode == WSPV_GS_WIRE ? "polygonMode LINE"
+                                                                   : "polygonMode POINT")
+                                    : "cull distance");
          } else {
             gsc.code = gsc.owned = gcode;
             gsc.size = gsize;
@@ -1120,11 +1200,36 @@ rewrite_shaders(struct wrapper_device *device, struct wrapper_emu_rewrite *rw,
             }
             if (want_fill)
                c_fill++;
+            EMU_LOG_FIRST(12, "geometry shader built: %s%s%s, input %s, face cull %u (frontFace %s, "
+                              "%s viewport), cull varying %s, primitive id %s, %zu bytes",
+                          want_fill ? (gp.out_mode == WSPV_GS_WIRE ? "polygonMode LINE"
+                                                                   : "polygonMode POINT")
+                                    : "",
+                          want_fill && gp.cull_location != WSPV_GS_NO_CULL ? " + " : "",
+                          gp.cull_location != WSPV_GS_NO_CULL ? "cull distance" : "",
+                          prim == 3 ? "triangles" : prim == 2 ? "lines" : "points",
+                          want_fill ? gp.face_cull : 0,
+                          gp.front_cw ? "CW" : "CCW", gp.flip_y ? "flipped" : "normal",
+                          gp.cull_location != WSPV_GS_NO_CULL ? "yes" : "no",
+                          gp.forward_primitive_id ? "forwarded" : "not read", gsize);
          }
       }
    }
 
 gs_done:
+   if (emu->fill_mode && app_polygon_mode != VK_POLYGON_MODE_FILL && !c_fill) {
+      /* the driver gets the polygon mode it does not support: it draws something
+       * else, or nothing -- the one line that explains an invisible wireframe */
+      EMU_LOG_FIRST(12, "polygonMode %s: no geometry shader for this pipeline (%s); the application's "
+                        "polygon mode goes to the driver",
+                    app_polygon_mode == VK_POLYGON_MODE_LINE ? "LINE" : "POINT",
+                    has_dynamic_state(info, VK_DYNAMIC_STATE_POLYGON_MODE_EXT) ? "dynamic polygon mode" :
+                    !device->emu_gs ? "no geometry shader on the device" :
+                    !plain ? "geometry / tessellation stages or rasterizer discard" :
+                    prim != 3 ? "not a triangle topology" :
+                    "the vertex shader could not be forwarded or the limits do not fit, see above");
+   }
+
    /* the cull distance did not make it into a geometry shader: drop it */
    if (!cull_handled) {
       if (stage_drop_distance(&vsc, vs_name, true))
@@ -1137,27 +1242,38 @@ gs_done:
    if (!vsc.changed && !fsc.changed && !gsc.changed)
       goto out;
 
-   if (vsc.changed && !rw_make_module(device, rw, vsc.code, vsc.size, &vm))
+   if (vsc.changed && !rw_make_module(device, rw, "vs_lowered", vsc.code, vsc.size, &vm))
       goto out;
-   if (fsc.changed && !rw_make_module(device, rw, fsc.code, fsc.size, &fm))
+   if (fsc.changed && !rw_make_module(device, rw, "fs_lowered", fsc.code, fsc.size, &fm))
       goto out;
-   if (gsc.changed && !rw_make_module(device, rw, gsc.code, gsc.size, &gm))
+   if (gsc.changed && !rw_make_module(device, rw, "gs_generated", gsc.code, gsc.size, &gm))
       goto out;
 
    stages = rw_alloc(rw, (info->stageCount + 1) * sizeof(*stages));
    if (!stages)
       goto out;
-   memcpy(stages, info->pStages, info->stageCount * sizeof(*stages));
-   if (vm)
-      stages[vs].module = vm;
-   if (fm)
-      stages[fs].module = fm;
-   if (gm) {
-      stages[info->stageCount].sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO;
-      stages[info->stageCount].stage = VK_SHADER_STAGE_GEOMETRY_BIT;
-      stages[info->stageCount].module = gm;
-      stages[info->stageCount].pName = "main";
-      info->stageCount++;
+   {
+      /* the stages stay in pipeline order: the geometry shader goes right
+       * behind the vertex shader (vertex, geometry, fragment) */
+      uint32_t n = 0;
+
+      for (uint32_t i = 0; i < info->stageCount; i++) {
+         stages[n] = info->pStages[i];
+         if ((int)i == vs && vm)
+            stages[n].module = vm;
+         if ((int)i == fs && fm)
+            stages[n].module = fm;
+         n++;
+         if ((int)i == vs && gm) {
+            memset(&stages[n], 0, sizeof(stages[n]));
+            stages[n].sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO;
+            stages[n].stage = VK_SHADER_STAGE_GEOMETRY_BIT;
+            stages[n].module = gm;
+            stages[n].pName = "main";
+            n++;
+         }
+      }
+      info->stageCount = n;
    }
    info->pStages = stages;
    rw->n_clip += c_clip;

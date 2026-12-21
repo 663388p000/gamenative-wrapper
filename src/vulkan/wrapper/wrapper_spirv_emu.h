@@ -26,6 +26,9 @@ extern "C" {
 
 struct wrapper_spv_stage_info {
    bool found;               /* entry point (model + name) exists                */
+   /* A distance counts only when a function body touches it: the default
+    * gl_PerVertex block of glslang declares ClipDistance / CullDistance in
+    * every vertex shader, whether it is written or not. */
    bool has_clip;            /* VS: writes ClipDistance, FS: reads it            */
    uint32_t clip_count;      /* size of the ClipDistance array                   */
    bool clip_unknown;        /* ClipDistance exists but has an unsupported type  */
@@ -80,8 +83,9 @@ bool wrapper_spv_lower_clip_fs(const uint32_t *code, size_t size_bytes,
 
 /*
  * Pass-through geometry shader built from the vertex shader's output
- * interface. It copies Position (PointSize), every Location varying and the
- * primitive id of each input vertex and, depending on out_mode:
+ * interface. It copies Position (PointSize), every Location varying and,
+ * when the fragment shader reads it, the primitive id of each input vertex
+ * and, depending on out_mode:
  *   WSPV_GS_PASS    emits the primitive unchanged (cull-distance emulation)
  *   WSPV_GS_WIRE    triangle -> closed line strip     (polygonMode LINE)
  *   WSPV_GS_POINTS  triangle -> its three corners     (polygonMode POINT)
@@ -89,18 +93,39 @@ bool wrapper_spv_lower_clip_fs(const uint32_t *code, size_t size_bytes,
  * the float[cull_count] varying at that location (written by
  * wrapper_spv_lower_cull_vs), every vertex is negative -- gl_CullDistance.
  * Refuses (false) anything it can not forward exactly: struct varyings,
- * Layer / ViewportIndex / ClipDistance / CullDistance builtins.
+ * Layer / ViewportIndex builtins, a ClipDistance / CullDistance the vertex
+ * shader still writes. (Distances it merely declares -- glslang's default
+ * gl_PerVertex does -- are not in the way.)
  */
 #define WSPV_GS_PASS    0
 #define WSPV_GS_WIRE    1
 #define WSPV_GS_POINTS  2
 #define WSPV_GS_NO_CULL 0xffffffffu
 
+/* face_cull: the same bits as VkCullModeFlags */
+#define WSPV_FACE_CULL_NONE  0
+#define WSPV_FACE_CULL_FRONT 1
+#define WSPV_FACE_CULL_BACK  2
+#define WSPV_FACE_CULL_BOTH  3
+
 struct wrapper_spv_gs_params {
    uint32_t in_prim;            /* 1 points, 2 lines, 3 triangles               */
    uint32_t out_mode;           /* WSPV_GS_*; WIRE/POINTS need in_prim == 3     */
    uint32_t cull_location;      /* WSPV_GS_NO_CULL if there is nothing to cull  */
    uint32_t cull_count;
+
+   /*
+    * WIRE / POINTS only: the triangle's face culling (a driver culls triangles
+    * it rasterizes, not the lines / points made from them). Ignored for PASS.
+    *   face_cull  WSPV_FACE_CULL_*
+    *   front_cw   frontFace is VK_FRONT_FACE_CLOCKWISE
+    *   flip_y     the viewport has a negative height (turns the facing over)
+    */
+   uint32_t face_cull;
+   bool front_cw;
+   bool flip_y;
+
+   bool forward_primitive_id;   /* the fragment shader reads gl_PrimitiveID     */
 
    /* Features enabled on the logical device, not merely supported. */
    bool shader_int16;
@@ -130,6 +155,7 @@ bool wrapper_spv_make_gs(const uint32_t *code, size_t size_bytes,
 #define WSPV_SCAN_CLIP_BUILTIN      (1u << 9)   /* ClipDistance decoration     */
 #define WSPV_SCAN_CULL_BUILTIN      (1u << 10)  /* CullDistance decoration     */
 #define WSPV_SCAN_STORAGE_BUFFER    (1u << 11)  /* declares a storage buffer   */
+#define WSPV_SCAN_PRIMITIVE_ID      (1u << 12)  /* PrimitiveId decoration      */
 uint32_t wrapper_spv_scan(const uint32_t *code, size_t size_bytes);
 
 /* ShaderViewportIndexLayerEXT (+ its extension) -> ShaderViewportIndex /

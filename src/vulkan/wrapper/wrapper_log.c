@@ -227,19 +227,23 @@ void init_wrapper_logging()
    CREATE_FOLDER(WRAPPER_VALIDATION_LOG_PATH, 0770);
 }
 
-void dump_shader_code(const uint32_t *code, size_t size) {
+void dump_shader_code_tagged(const char *tag, const uint32_t *code, size_t size) {
    char file[PATH_MAX_SIZE];
    static unsigned int index = 0;
    unsigned int shader_index = __atomic_fetch_add(&index, 1, __ATOMIC_RELAXED);
 
-   snprintf(file, sizeof(file), "%s/%s_shader_%u.spv", WRAPPER_SHADER_LOG_PATH,
-            get_executable_name(), shader_index);
+   snprintf(file, sizeof(file), "%s/%s_%s_%u.spv", WRAPPER_SHADER_LOG_PATH,
+            get_executable_name(), tag ? tag : "shader", shader_index);
 
    FILE *fp = fopen(file, "wb");
    if (fp) {
       fwrite(code, 1, size, fp);
       fclose(fp);
    }
+}
+
+void dump_shader_code(const uint32_t *code, size_t size) {
+   dump_shader_code_tagged("shader", code, size);
 }
 
 VKAPI_ATTR VkBool32 VKAPI_CALL

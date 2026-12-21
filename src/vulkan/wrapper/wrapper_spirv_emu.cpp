@@ -226,11 +226,13 @@ struct Module {
       return const_u32(d->w[2], n);
    }
 
-   /* locations a type occupies in a stage interface; UNKNOWN if unsure */
-   uint32_t slots(uint32_t type) const
+   /* locations a type occupies in a stage interface; UNKNOWN if unsure. (`depth`:
+    * a valid type nests three levels at most; a corrupt module whose array or
+    * matrix names itself must not recurse forever.) */
+   uint32_t slots(uint32_t type, unsigned depth = 0) const
    {
       const Inst *d = def(type);
-      if (!d)
+      if (!d || depth > 8)
          return WSPV_SLOTS_UNKNOWN;
 
       switch (d->op) {
@@ -275,7 +277,7 @@ struct Module {
          if (d->w.size() != 3 || d->w[2] < 2 || d->w[2] > 4)
             return WSPV_SLOTS_UNKNOWN;
 
-         uint32_t c = slots(d->w[1]);
+         uint32_t c = slots(d->w[1], depth + 1);
          if (c == WSPV_SLOTS_UNKNOWN ||
              c > (WSPV_SLOTS_UNKNOWN - 1) / d->w[2])
             return WSPV_SLOTS_UNKNOWN;
@@ -288,7 +290,7 @@ struct Module {
          if (!arr_info(type, e, n) || n == 0)
             return WSPV_SLOTS_UNKNOWN;
 
-         uint32_t s = slots(e);
+         uint32_t s = slots(e, depth + 1);
          if (s == WSPV_SLOTS_UNKNOWN ||
              s > (WSPV_SLOTS_UNKNOWN - 1) / n)
             return WSPV_SLOTS_UNKNOWN;
@@ -673,6 +675,48 @@ emit(const Module &m, uint32_t **out, size_t *out_size_bytes)
 
 /* ---------------------------------------------------------------- analysis */
 
+/*
+ * Does any function body touch this builtin? `member` < 0: `var` is the builtin
+ * itself; otherwise `var` is the gl_PerVertex style block and the question is
+ * about that member.
+ *
+ * The declaration alone says nothing. glslang puts ClipDistance and CullDistance
+ * into the default gl_PerVertex block of every vertex shader (the capability is
+ * only added once a shader really uses one), so an ordinary shader that writes
+ * gl_Position and nothing else still "has" both. Only an instruction that
+ * references the variable counts; a plain access chain with a constant member
+ * index counts for that member, anything else for every member.
+ */
+static bool
+builtin_touched(const Module &m, uint32_t var, int member)
+{
+   for (size_t k = m.first_function(); k < m.v.size(); k++) {
+      const Inst &in = m.v[k];
+
+      if (in.op == OpFunction_ || in.op == OpLabel_)
+         continue;
+
+      bool mentions = false;
+      for (uint32_t w : in.w)
+         if (w == var) {
+            mentions = true;
+            break;
+         }
+      if (!mentions)
+         continue;
+
+      if (member >= 0 &&
+          (in.op == OpAccessChain_ || in.op == OpInBoundsAccessChain_) &&
+          in.w.size() >= 4 && in.w[2] == var) {
+         uint32_t idx;
+         if (m.const_u32(in.w[3], idx) && idx != (uint32_t)member)
+            continue;               /* another member of the block */
+      }
+      return true;
+   }
+   return false;
+}
+
 static void
 classify(const Module &m, wrapper_spv_stage_info *out, uint32_t builtin, uint32_t type)
 {
@@ -741,7 +785,10 @@ analyze_module(const Module &m, uint32_t model, const char *name, wrapper_spv_st
 
       uint32_t bi;
       if (m.decor(vi.id, DecBuiltIn, &bi)) {
-         classify(m, out, bi, vi.pointee);
+         /* a distance that is declared but never touched is not there */
+         if ((bi != BiClipDistance && bi != BiCullDistance) ||
+             builtin_touched(m, vi.id, -1))
+            classify(m, out, bi, vi.pointee);
          continue;
       }
 
@@ -750,7 +797,9 @@ analyze_module(const Module &m, uint32_t model, const char *name, wrapper_spv_st
          for (uint32_t mi = 0; mi + 1 < t->w.size(); mi++) {
             uint32_t loc, mtype = t->w[1 + mi];
             if (m.member_decor(t->w[0], mi, DecBuiltIn, &bi)) {
-               classify(m, out, bi, mtype);
+               if ((bi != BiClipDistance && bi != BiCullDistance) ||
+                   builtin_touched(m, vi.id, (int)mi))
+                  classify(m, out, bi, mtype);
             } else if (m.member_decor(t->w[0], mi, DecLocation, &loc)) {
                uint32_t s = m.slots(mtype);
                if (s == WSPV_SLOTS_UNKNOWN ||
@@ -1478,7 +1527,10 @@ enum : uint32_t {
    OpExtension_ = 10, OpMemoryModel_ = 14, OpExecutionMode_ = 16,
    OpTypeVoid_ = 19, OpTypeFunction_ = 33,
    OpFunctionEnd_ = 56,
-   OpLogicalAnd_ = 167,
+   OpCompositeExtract_ = 81,
+   OpFAdd_ = 129, OpFSub_ = 131, OpFMul_ = 133,
+   OpLogicalAnd_ = 167, OpLogicalNot_ = 168,
+   OpFOrdGreaterThan_ = 186,
    OpEmitVertex_ = 218, OpEndPrimitive_ = 219,
    OpBranch_ = 249, OpReturn_ = 253,
 };
@@ -1602,6 +1654,7 @@ gs_type_ok(const Module &m, uint32_t type,
 
 struct GsUser {
    uint32_t var, type, location;
+   bool flat = false;              /* Flat: one value per primitive (provoking vertex) */
    std::vector<Inst> out_decos;    /* decorations the output variable keeps */
    std::vector<uint32_t> in_decos; /* Component, if any (Location is added) */
    uint32_t in_var = 0;
@@ -1775,6 +1828,9 @@ struct GsGen {
    }
 
    uint32_t constant_u32(uint32_t v) { return constant(u32(), v); }
+   uint32_t i32() { return type_simple(OpTypeInt_, {32, 1}); }
+   /* what glslang uses for the indices of an access chain */
+   uint32_t constant_i32(uint32_t v) { return constant(i32(), v); }
 
    uint32_t array_of(uint32_t elem, uint32_t n)
    {
@@ -1828,6 +1884,11 @@ gs_collect(const Module &m, const Entry &e, GsIface &g, const wrapper_spv_gs_par
          continue;
 
       if (m.decor(vi.id, DecBuiltIn, &bi)) {
+         if (bi == BiClipDistance || bi == BiCullDistance) {
+            if (builtin_touched(m, vi.id, -1))
+               return false;    /* written: it has to be lowered before this */
+            continue;           /* declared and never written: nothing to forward */
+         }
          if (!gs_builtin_type_ok(m, bi, vi.pointee))
             return false;
          if (bi == BiPosition)
@@ -1835,7 +1896,7 @@ gs_collect(const Module &m, const Entry &e, GsIface &g, const wrapper_spv_gs_par
          else if (bi == BiPointSize)
             g.has_psize = true;
          else
-            return false;    /* ClipDistance, CullDistance, Layer, ViewportIndex, ... */
+            return false;    /* Layer, ViewportIndex, ... */
          continue;
       }
 
@@ -1848,10 +1909,18 @@ gs_collect(const Module &m, const Entry &e, GsIface &g, const wrapper_spv_gs_par
             if (!m.def(t->w[mi]))
                return false;
 
-         /* gl_PerVertex style block: Position / PointSize members only */
+         /* gl_PerVertex style block: Position / PointSize members only. The
+          * ClipDistance / CullDistance members glslang adds to every default
+          * block are fine as long as the shader never writes them. */
          for (uint32_t mi = 0; mi + 1 < t->w.size(); mi++) {
-            if (!m.member_decor(t->w[0], mi, DecBuiltIn, &bi) ||
-                !gs_builtin_type_ok(m, bi, t->w[1 + mi]))
+            if (!m.member_decor(t->w[0], mi, DecBuiltIn, &bi))
+               return false;
+            if (bi == BiClipDistance || bi == BiCullDistance) {
+               if (builtin_touched(m, vi.id, (int)mi))
+                  return false;
+               continue;
+            }
+            if (!gs_builtin_type_ok(m, bi, t->w[1 + mi]))
                return false;
             if (bi == BiPosition)
                g.has_pos = true;
@@ -1885,6 +1954,8 @@ gs_collect(const Module &m, const Entry &e, GsIface &g, const wrapper_spv_gs_par
          case DecRelaxedPrecision:
             if (in.w.size() != 2)
                return false;
+            if (in.w[1] == DecFlat)
+               u.flat = true;
             u.out_decos.push_back(in);
             break;
          case DecComponent:
@@ -1927,37 +1998,50 @@ make_gs(const Module &vs, const char *entry, const wrapper_spv_gs_params &p,
       return false;
    if (p.out_mode != WSPV_GS_PASS && p.in_prim != 3)
       return false;
+   if (p.face_cull > WSPV_FACE_CULL_BOTH)
+      return false;
    if (!vs.find_entry(WSPV_VERTEX, entry, e) || !gs_collect(vs, e, g, p))
       return false;
 
    const uint32_t nverts = p.in_prim;                 /* vertices per input primitive */
    const uint32_t max_out = p.out_mode == WSPV_GS_WIRE ? 4 : nverts;
 
+   /*
+    * WIRE / POINTS draw what the driver would have rasterized as a filled
+    * triangle, and only a triangle is ever face culled: that part is ours now.
+    * (PASS emits a triangle again; the driver culls it itself.)
+    */
+   const bool tri_to_prim = p.out_mode != WSPV_GS_PASS;
+   const bool face_all = tri_to_prim && p.face_cull == WSPV_FACE_CULL_BOTH;
+   const bool face_test = tri_to_prim && (p.face_cull == WSPV_FACE_CULL_FRONT ||
+                                          p.face_cull == WSPV_FACE_CULL_BACK);
+
    /* the cull varying produced by wrapper_spv_lower_cull_vs() is consumed here
     * and not forwarded to the fragment shader */
    if (p.cull_location != WSPV_GS_NO_CULL &&
-       (p.cull_count == 0 || p.cull_count > 8))
+       (p.cull_count == 0 || p.cull_count > 8 || p.cull_location >= UINT32_MAX - 8))
       return false;
 
    const bool cull = p.cull_location != WSPV_GS_NO_CULL;
-   int cull_idx = -1;
    if (cull) {
+      bool found = false;
       for (size_t i = 0; i < g.users.size(); i++) {
          uint32_t elem, n;
          const Inst *el;
          if (g.users[i].location == p.cull_location &&
              vs.arr_info(g.users[i].type, elem, n) && n == p.cull_count &&
-             p.cull_count <= 8 &&
              (el = vs.def(elem)) && el->op == OpTypeFloat_ &&
              el->w.size() == 2 && el->w[1] == 32) {
-            cull_idx = (int)i;
+            g.users.erase(g.users.begin() + i);       /* consumed, not forwarded */
+            found = true;
             break;
          }
       }
-      if (cull_idx < 0)
+      if (!found)
          return false;
    }
    const bool psize = g.has_psize && p.forward_point_size;
+   const bool pid = p.forward_primitive_id;
 
    GsGen gen(vs);
    for (const GsUser &u : g.users)
@@ -1967,42 +2051,59 @@ make_gs(const Module &vs, const char *entry, const wrapper_spv_gs_params &p,
    const uint32_t t_f32 = gen.f32(), t_u32 = gen.u32(), t_vec4 = gen.vec4();
    const uint32_t t_void = gen.type_simple(OpTypeVoid_, {});
    const uint32_t t_fn = gen.type_simple(OpTypeFunction_, {t_void});
-   const uint32_t t_bool = cull ? gen.boolean() : 0;
+   const uint32_t t_bool = (cull || face_test) ? gen.boolean() : 0;
 
-   /* per-vertex block: gl_in[] / gl_out */
-   const uint32_t blk = gen.new_id();
-   {
+   /*
+    * Per-vertex blocks, gl_in[] and gl_out. Two struct types, the way glslang
+    * makes them: the type that is the array element on the input side is not
+    * the type of the output variable.
+    */
+   const uint32_t blk_in = gen.new_id(), blk_out = gen.new_id();
+   for (uint32_t b : { blk_in, blk_out }) {
       Inst s;
       s.op = OpTypeStruct_;
-      s.w = {blk, t_vec4};
+      s.w = {b, t_vec4};
       if (psize)
          s.w.push_back(t_f32);
       gen.globals.push_back(s);
    }
-   const uint32_t blk_arr = gen.array_of(blk, nverts);
+   const uint32_t blk_arr = gen.array_of(blk_in, nverts);
    const uint32_t gl_in = gen.new_id(), gl_out = gen.new_id();
    gen.globals.push_back(Inst(OpVariable_, {gen.ptr(StInput, blk_arr), gl_in, StInput}));
-   gen.globals.push_back(Inst(OpVariable_, {gen.ptr(StOutput, blk), gl_out, StOutput}));
+   gen.globals.push_back(Inst(OpVariable_, {gen.ptr(StOutput, blk_out), gl_out, StOutput}));
 
-   /* inputs: one [nverts] array per forwarded varying (and the cull distances) */
+   /* inputs: one [nverts] array per forwarded varying */
    for (GsUser &u : g.users) {
       u.in_var = gen.new_id();
       gen.globals.push_back(Inst(OpVariable_,
          {gen.ptr(StInput, gen.array_of(u.type, nverts)), u.in_var, StInput}));
    }
 
-   /* outputs: the vertex shader's own variables, same type, same decorations */
-   for (size_t i = 0; i < g.users.size(); i++) {
-      if ((int)i == cull_idx)
-         continue;
+   /*
+    * The cull distances: one float[nverts] input per plane, at its own
+    * location. The vertex shader exports float[N] at cull_location; reading
+    * that as float[nverts][N] would make an array of arrays of the interface,
+    * which is a shape of its own for a driver's compiler.
+    */
+   std::vector<uint32_t> cull_in;
+   for (uint32_t k = 0; cull && k < p.cull_count; k++) {
+      cull_in.push_back(gen.new_id());
       gen.globals.push_back(Inst(OpVariable_,
-         {gen.ptr(StOutput, g.users[i].type), g.users[i].var, StOutput}));
+         {gen.ptr(StInput, gen.array_of(t_f32, nverts)), cull_in.back(), StInput}));
    }
 
-   /* gl_PrimitiveID passes through (a fragment shader may read it) */
-   const uint32_t pid_in = gen.new_id(), pid_out = gen.new_id();
-   gen.globals.push_back(Inst(OpVariable_, {gen.ptr(StInput, t_u32), pid_in, StInput}));
-   gen.globals.push_back(Inst(OpVariable_, {gen.ptr(StOutput, t_u32), pid_out, StOutput}));
+   /* outputs: the vertex shader's own variables, same type, same decorations */
+   for (const GsUser &u : g.users)
+      gen.globals.push_back(Inst(OpVariable_, {gen.ptr(StOutput, u.type), u.var, StOutput}));
+
+   /* gl_PrimitiveID passes through when the fragment shader reads it */
+   uint32_t pid_in = 0, pid_out = 0;
+   if (pid) {
+      pid_in = gen.new_id();
+      pid_out = gen.new_id();
+      gen.globals.push_back(Inst(OpVariable_, {gen.ptr(StInput, t_u32), pid_in, StInput}));
+      gen.globals.push_back(Inst(OpVariable_, {gen.ptr(StOutput, t_u32), pid_out, StOutput}));
+   }
 
    const uint32_t p_in_vec4 = gen.ptr(StInput, t_vec4), p_out_vec4 = gen.ptr(StOutput, t_vec4);
    const uint32_t p_in_f32 = gen.ptr(StInput, t_f32), p_out_f32 = gen.ptr(StOutput, t_f32);
@@ -2010,31 +2111,43 @@ make_gs(const Module &vs, const char *entry, const wrapper_spv_gs_params &p,
    for (size_t i = 0; i < g.users.size(); i++)
       p_in_user[i] = gen.ptr(StInput, g.users[i].type);
 
-   std::vector<uint32_t> cv(std::max<uint32_t>(nverts, 2));
-   for (uint32_t i = 0; i < cv.size(); i++)
-      cv[i] = gen.constant_u32(i);
-   std::vector<uint32_t> ck;
-   for (uint32_t k = 0; cull && k < p.cull_count; k++)
-      ck.push_back(gen.constant_u32(k));
-   const uint32_t zero_f = cull ? gen.constant(t_f32, 0) : 0;
+   /* signed int indices (member of a block, vertex of the primitive) */
+   std::vector<uint32_t> ci(std::max<uint32_t>(nverts, 2));
+   for (uint32_t i = 0; i < ci.size(); i++)
+      ci[i] = gen.constant_i32(i);
+   const uint32_t zero_f = (cull || face_test) ? gen.constant(t_f32, 0) : 0;
 
    /* ------------------------------------------------------------------ body */
    std::vector<Inst> body;
    auto I = [&](uint32_t op, std::initializer_list<uint32_t> w) { body.push_back(Inst(op, w)); };
+   auto fbin = [&](uint32_t op, uint32_t a, uint32_t b) {
+      uint32_t r = gen.new_id();
+      I(op, {t_f32, r, a, b});
+      return r;
+   };
 
    const uint32_t main_id = gen.new_id();
    I(OpLabel_, {gen.new_id()});
 
-   /* a primitive is culled when, for one plane, every vertex is negative */
-   uint32_t merge_label = 0;
-   if (cull) {
-      const GsUser &cu = g.users[cull_idx];
-      uint32_t culled = 0;
+   /* the primitive is dropped when `culled` holds */
+   uint32_t culled = 0;
+   auto cull_if = [&](uint32_t cond) {
+      if (!culled) {
+         culled = cond;
+      } else {
+         uint32_t o = gen.new_id();
+         I(OpLogicalOr_, {t_bool, o, culled, cond});
+         culled = o;
+      }
+   };
+
+   /* gl_CullDistance: dropped when, for one plane, every vertex is negative */
+   if (cull && !face_all) {
       for (uint32_t k = 0; k < p.cull_count; k++) {
          uint32_t all_neg = 0;
          for (uint32_t i = 0; i < nverts; i++) {
             uint32_t ptr_id = gen.new_id(), val = gen.new_id(), neg = gen.new_id();
-            I(OpAccessChain_, {p_in_f32, ptr_id, cu.in_var, cv[i], ck[k]});
+            I(OpAccessChain_, {p_in_f32, ptr_id, cull_in[k], ci[i]});
             I(OpLoad_, {t_f32, val, ptr_id});
             I(OpFOrdLessThan_, {t_bool, neg, val, zero_f});
             if (!all_neg) {
@@ -2045,14 +2158,69 @@ make_gs(const Module &vs, const char *entry, const wrapper_spv_gs_params &p,
                all_neg = a;
             }
          }
-         if (!culled) {
-            culled = all_neg;
-         } else {
-            uint32_t o = gen.new_id();
-            I(OpLogicalOr_, {t_bool, o, culled, all_neg});
-            culled = o;
-         }
+         cull_if(all_neg);
       }
+   }
+
+   /*
+    * cullMode FRONT / BACK. The facing is the sign of the determinant of the
+    * homogeneous rows (x y w) of the three vertices: twice the signed area in
+    * window space for w = 1, and it keeps the right sign for a triangle that
+    * crosses the w = 0 plane (the part that survives clipping keeps the
+    * orientation of the whole). It is negative for a triangle that is
+    * clockwise on the screen, positive for a counter-clockwise one -- for a
+    * viewport that is not flipped; a negative-height viewport turns it over.
+    */
+   if (face_test) {
+      uint32_t x[3], y[3], w[3];
+
+      for (uint32_t i = 0; i < 3; i++) {
+         uint32_t a = gen.new_id(), v = gen.new_id();
+         I(OpAccessChain_, {p_in_vec4, a, gl_in, ci[i], ci[0]});
+         I(OpLoad_, {t_vec4, v, a});
+         x[i] = gen.new_id();
+         y[i] = gen.new_id();
+         w[i] = gen.new_id();
+         I(OpCompositeExtract_, {t_f32, x[i], v, 0});
+         I(OpCompositeExtract_, {t_f32, y[i], v, 1});
+         I(OpCompositeExtract_, {t_f32, w[i], v, 3});
+      }
+
+      /* det = x0 (y1 w2 - y2 w1) - y0 (x1 w2 - x2 w1) + w0 (x1 y2 - x2 y1) */
+      uint32_t t1 = fbin(OpFMul_, y[1], w[2]);
+      uint32_t t2 = fbin(OpFMul_, y[2], w[1]);
+      uint32_t m0 = fbin(OpFSub_, t1, t2);
+      uint32_t r0 = fbin(OpFMul_, x[0], m0);
+      uint32_t t3 = fbin(OpFMul_, x[1], w[2]);
+      uint32_t t4 = fbin(OpFMul_, x[2], w[1]);
+      uint32_t m1 = fbin(OpFSub_, t3, t4);
+      uint32_t r1 = fbin(OpFMul_, y[0], m1);
+      uint32_t t5 = fbin(OpFMul_, x[1], y[2]);
+      uint32_t t6 = fbin(OpFMul_, x[2], y[1]);
+      uint32_t m2 = fbin(OpFSub_, t5, t6);
+      uint32_t r2 = fbin(OpFMul_, w[0], m2);
+      uint32_t d1 = fbin(OpFSub_, r0, r1);
+      uint32_t det = fbin(OpFAdd_, d1, r2);
+
+      /* front: counter-clockwise frontFace -> det < 0, clockwise -> det > 0;
+       * a flipped viewport swaps the two */
+      const bool front_if_negative = p.front_cw == p.flip_y;
+      const uint32_t cmp_op = front_if_negative ? (uint32_t)OpFOrdLessThan_
+                                                : (uint32_t)OpFOrdGreaterThan_;
+      uint32_t is_front = gen.new_id();
+      I(cmp_op, {t_bool, is_front, det, zero_f});
+
+      if (p.face_cull == WSPV_FACE_CULL_FRONT) {
+         cull_if(is_front);
+      } else {
+         uint32_t back = gen.new_id();
+         I(OpLogicalNot_, {t_bool, back, is_front});
+         cull_if(back);
+      }
+   }
+
+   uint32_t merge_label = 0;
+   if (culled) {
       merge_label = gen.new_id();
       uint32_t emit_label = gen.new_id();
       I(OpSelectionMerge_, {merge_label, 0});
@@ -2062,53 +2230,58 @@ make_gs(const Module &vs, const char *entry, const wrapper_spv_gs_params &p,
 
    auto emit_vertex = [&](uint32_t i) {
       uint32_t a = gen.new_id(), v = gen.new_id(), b = gen.new_id();
-      I(OpAccessChain_, {p_in_vec4, a, gl_in, cv[i], cv[0]});
+      I(OpAccessChain_, {p_in_vec4, a, gl_in, ci[i], ci[0]});
       I(OpLoad_, {t_vec4, v, a});
-      I(OpAccessChain_, {p_out_vec4, b, gl_out, cv[0]});
+      I(OpAccessChain_, {p_out_vec4, b, gl_out, ci[0]});
       I(OpStore_, {b, v});
       if (psize) {
          a = gen.new_id(); v = gen.new_id(); b = gen.new_id();
-         I(OpAccessChain_, {p_in_f32, a, gl_in, cv[i], cv[1]});
+         I(OpAccessChain_, {p_in_f32, a, gl_in, ci[i], ci[1]});
          I(OpLoad_, {t_f32, v, a});
-         I(OpAccessChain_, {p_out_f32, b, gl_out, cv[1]});
+         I(OpAccessChain_, {p_out_f32, b, gl_out, ci[1]});
          I(OpStore_, {b, v});
       }
       for (size_t n = 0; n < g.users.size(); n++) {
-         if ((int)n == cull_idx)
-            continue;
+         /* a Flat varying belongs to the triangle, not to the vertex: every
+          * line / point made from it carries the provoking vertex's value */
+         const uint32_t src = tri_to_prim && g.users[n].flat ? 0 : i;
          a = gen.new_id(); v = gen.new_id();
-         I(OpAccessChain_, {p_in_user[n], a, g.users[n].in_var, cv[i]});
+         I(OpAccessChain_, {p_in_user[n], a, g.users[n].in_var, ci[src]});
          I(OpLoad_, {g.users[n].type, v, a});
          I(OpStore_, {g.users[n].var, v});
       }
-      v = gen.new_id();
-      I(OpLoad_, {t_u32, v, pid_in});
-      I(OpStore_, {pid_out, v});
+      if (pid) {
+         v = gen.new_id();
+         I(OpLoad_, {t_u32, v, pid_in});
+         I(OpStore_, {pid_out, v});
+      }
       I(OpEmitVertex_, {});
    };
 
-   switch (p.out_mode) {
-   case WSPV_GS_PASS:
-      for (uint32_t i = 0; i < nverts; i++)
-         emit_vertex(i);
-      I(OpEndPrimitive_, {});
-      break;
-   case WSPV_GS_WIRE:                      /* v0 v1 v2 v0: the three edges */
-      emit_vertex(0);
-      emit_vertex(1);
-      emit_vertex(2);
-      emit_vertex(0);
-      I(OpEndPrimitive_, {});
-      break;
-   default:                                /* WSPV_GS_POINTS: the three corners */
-      for (uint32_t i = 0; i < 3; i++) {
-         emit_vertex(i);
+   if (!face_all) {                        /* FRONT_AND_BACK: no triangle survives */
+      switch (p.out_mode) {
+      case WSPV_GS_PASS:
+         for (uint32_t i = 0; i < nverts; i++)
+            emit_vertex(i);
          I(OpEndPrimitive_, {});
+         break;
+      case WSPV_GS_WIRE:                   /* v0 v1 v2 v0: the three edges */
+         emit_vertex(0);
+         emit_vertex(1);
+         emit_vertex(2);
+         emit_vertex(0);
+         I(OpEndPrimitive_, {});
+         break;
+      default:                             /* WSPV_GS_POINTS: the three corners */
+         for (uint32_t i = 0; i < 3; i++) {
+            emit_vertex(i);
+            I(OpEndPrimitive_, {});
+         }
+         break;
       }
-      break;
    }
 
-   if (cull) {
+   if (culled) {
       I(OpBranch_, {merge_label});
       I(OpLabel_, {merge_label});
    }
@@ -2170,12 +2343,15 @@ make_gs(const Module &vs, const char *entry, const wrapper_spv_gs_params &p,
       ep.w.insert(ep.w.end(), name.begin(), name.end());
       ep.w.push_back(gl_in);
       ep.w.push_back(gl_out);
-      ep.w.push_back(pid_in);
-      ep.w.push_back(pid_out);
-      for (size_t i = 0; i < g.users.size(); i++) {
-         ep.w.push_back(g.users[i].in_var);
-         if ((int)i != cull_idx)
-            ep.w.push_back(g.users[i].var);
+      if (pid) {
+         ep.w.push_back(pid_in);
+         ep.w.push_back(pid_out);
+      }
+      for (uint32_t c : cull_in)
+         ep.w.push_back(c);
+      for (const GsUser &u : g.users) {
+         ep.w.push_back(u.in_var);
+         ep.w.push_back(u.var);
       }
       mod.push_back(ep);
    }
@@ -2196,20 +2372,24 @@ make_gs(const Module &vs, const char *entry, const wrapper_spv_gs_params &p,
    mod.push_back(Inst(OpExecutionMode_, {main_id, ExecOutputVertices, max_out}));
 
    /* annotations */
-   mod.push_back(Inst(OpDecorate_, {blk, DecBlock}));
-   mod.push_back(Inst(OpMemberDecorate_, {blk, 0, DecBuiltIn, BiPosition}));
-   if (psize)
-      mod.push_back(Inst(OpMemberDecorate_, {blk, 1, DecBuiltIn, BiPointSize}));
-   mod.push_back(Inst(OpDecorate_, {pid_in, DecBuiltIn, BiPrimitiveId}));
-   mod.push_back(Inst(OpDecorate_, {pid_out, DecBuiltIn, BiPrimitiveId}));
-   for (size_t i = 0; i < g.users.size(); i++) {
-      const GsUser &u = g.users[i];
+   for (uint32_t b : { blk_in, blk_out }) {
+      mod.push_back(Inst(OpDecorate_, {b, DecBlock}));
+      mod.push_back(Inst(OpMemberDecorate_, {b, 0, DecBuiltIn, BiPosition}));
+      if (psize)
+         mod.push_back(Inst(OpMemberDecorate_, {b, 1, DecBuiltIn, BiPointSize}));
+   }
+   if (pid) {
+      mod.push_back(Inst(OpDecorate_, {pid_in, DecBuiltIn, BiPrimitiveId}));
+      mod.push_back(Inst(OpDecorate_, {pid_out, DecBuiltIn, BiPrimitiveId}));
+   }
+   for (uint32_t k = 0; k < cull_in.size(); k++)
+      mod.push_back(Inst(OpDecorate_, {cull_in[k], DecLocation, p.cull_location + k}));
+   for (const GsUser &u : g.users) {
       mod.push_back(Inst(OpDecorate_, {u.in_var, DecLocation, u.location}));
       for (uint32_t c : u.in_decos)
          mod.push_back(Inst(OpDecorate_, {u.in_var, DecComponent, c}));
-      if ((int)i != cull_idx)
-         for (const Inst &d : u.out_decos)
-            mod.push_back(d);
+      for (const Inst &d : u.out_decos)
+         mod.push_back(d);
    }
 
    /*
@@ -2864,6 +3044,8 @@ wrapper_spv_scan(const uint32_t *code, size_t size_bytes)
             flags |= WSPV_SCAN_CLIP_BUILTIN;
          else if (code[i + 3] == BiCullDistance)
             flags |= WSPV_SCAN_CULL_BUILTIN;
+         else if (code[i + 3] == BiPrimitiveId)
+            flags |= WSPV_SCAN_PRIMITIVE_ID;
       } else if (op == OpDecorate_ && wc >= 3 && code[i + 2] == 3 /* BufferBlock */) {
          flags |= WSPV_SCAN_STORAGE_BUFFER;
       } else if (op == OpTypePointer_ && wc == 4 && code[i + 2] == 12 /* StorageBuffer */) {

@@ -249,24 +249,79 @@ wrapper_plan_map_memory(struct wrapper_physical_device *pdevice, bool dmabuf_mem
    }
 }
 
+/* vkEnumerateInstanceExtensionProperties / vkEnumerateDeviceExtensionProperties
+ * from the wrapper's own table of what an application may use. Mesa's common
+ * enumeration also asks an Android allow-list (ANDROID_STRICT builds) that knows
+ * nothing newer than the Android release it was written for, and leaves out the
+ * extensions the driver really has (VK_KHR_maintenance5, ...); see
+ * WRAPPER_CONFIG_EXT_LIST_FROM_SUPPORTED_TABLE. The two-call contract is the
+ * specification's: no array asks for the count; an array that is too short gets
+ * what fits and VK_INCOMPLETE. */
+VkResult
+wrapper_enumerate_extension_flags(const bool *supported,
+                                  const VkExtensionProperties *props,
+                                  uint32_t count,
+                                  uint32_t *pPropertyCount,
+                                  VkExtensionProperties *pProperties)
+{
+   const uint32_t room = pProperties ? *pPropertyCount : 0;
+   uint32_t total = 0;
+
+   for (uint32_t i = 0; i < count; i++) {
+      if (!supported[i])
+         continue;
+
+      if (total < room)
+         pProperties[total] = props[i];
+      total++;
+   }
+
+   if (!pProperties) {
+      *pPropertyCount = total;
+      return VK_SUCCESS;
+   }
+
+   if (total > room) {
+      *pPropertyCount = room;
+      return VK_INCOMPLETE;
+   }
+
+   *pPropertyCount = total;
+   return VK_SUCCESS;
+}
+
 static VkResult
 wrapper_setup_device_extensions(struct wrapper_physical_device *pdevice) {
    struct vk_device_extension_table *exts = &pdevice->vk.supported_extensions;
-   VkExtensionProperties pdevice_extensions[VK_DEVICE_EXTENSION_COUNT];
-   uint32_t pdevice_extension_count = VK_DEVICE_EXTENSION_COUNT;
+   VkExtensionProperties *pdevice_extensions;
+   uint32_t pdevice_extension_count = 0;
    VkResult result;
+
+   result = pdevice->dispatch_table.EnumerateDeviceExtensionProperties(
+      pdevice->dispatch_handle, NULL, &pdevice_extension_count, NULL);
+   if (result != VK_SUCCESS)
+      return result;
+
+   /* The list lives on the heap: it is as long as the driver says, however many
+    * extensions that is, and a table of a few hundred entries is not something to
+    * put on the stack of whichever thread enumerates the devices first. */
+   pdevice_extensions = malloc((pdevice_extension_count + 1) * sizeof(*pdevice_extensions));
+   if (!pdevice_extensions)
+      return VK_ERROR_OUT_OF_HOST_MEMORY;
 
    result = pdevice->dispatch_table.EnumerateDeviceExtensionProperties(
       pdevice->dispatch_handle, NULL, &pdevice_extension_count, pdevice_extensions);
 
-   /* VK_INCOMPLETE only means the driver lists more extensions than the table
-    * has room for; the entries it did return are valid. */
-   if (result != VK_SUCCESS && result != VK_INCOMPLETE)
+   /* VK_INCOMPLETE only means the list grew between the two calls; the entries
+    * it did return are valid. */
+   if (result != VK_SUCCESS && result != VK_INCOMPLETE) {
+      free(pdevice_extensions);
       return result;
+   }
 
    *exts = wrapper_device_extensions;
 
-   for (int i = 0; i < pdevice_extension_count; i++) {
+   for (uint32_t i = 0; i < pdevice_extension_count; i++) {
       int idx;
       for (idx = 0; idx < VK_DEVICE_EXTENSION_COUNT; idx++) {
          if (strcmp(vk_device_extensions[idx].extensionName,
@@ -274,19 +329,72 @@ wrapper_setup_device_extensions(struct wrapper_physical_device *pdevice) {
             break;
       }
 
-      if (idx >= VK_DEVICE_EXTENSION_COUNT)
+      /* An extension this build has no table slot for can be neither listed nor
+       * enabled (the Mesa runtime refuses a name it does not know). It is named
+       * here so a vk.xml that is older than the driver shows in the log. */
+      if (idx >= VK_DEVICE_EXTENSION_COUNT) {
+         WRAPPER_LOG(info, "Driver extension %s (revision %u) is not in this build's "
+                           "extension table: not reported",
+                     pdevice_extensions[i].extensionName,
+                     pdevice_extensions[i].specVersion);
          continue;
+      }
 
-      if (wrapper_filter_extensions.extensions[idx])
+      if (wrapper_filter_extensions.extensions[idx]) {
+         WRAPPER_LOG(info, "Driver extension %s is hidden on purpose: the swapchain "
+                           "is the wrapper's own and does not implement it",
+                     pdevice_extensions[i].extensionName);
          continue;
+      }
 
       pdevice->base_supported_extensions.extensions[idx] =
          exts->extensions[idx] = true;
    }
 
+   free(pdevice_extensions);
+
    exts->KHR_present_wait = exts->KHR_timeline_semaphore;
 
    return VK_SUCCESS;
+}
+
+/* What the application is told, set against what the driver has (log level
+ * "info", once per physical device, after every policy has run). The extensions
+ * the driver lists but this build cannot represent, and the ones hidden because
+ * the wrapper's own swapchain replaces them, were named while the driver's list
+ * was read (wrapper_setup_device_extensions); every other difference is named
+ * here. */
+static void
+wrapper_log_extension_report(const struct wrapper_physical_device *pdevice)
+{
+   uint32_t reported = 0, hidden = 0, provided = 0;
+
+   if (!WRAPPER_CONFIG_EXT_REPORT_LOG || !WRAPPER_LOG_LEVEL(info))
+      return;
+
+   for (int i = 0; i < VK_DEVICE_EXTENSION_COUNT; i++) {
+      const bool from_driver = pdevice->base_supported_extensions.extensions[i];
+      const bool listed = pdevice->vk.supported_extensions.extensions[i];
+
+      if (listed)
+         reported++;
+
+      if (from_driver && !listed) {
+         hidden++;
+         WRAPPER_LOG(info, "  driver has %s, not reported (WRAPPER_EXTENSION_BLACKLIST "
+                           "or a policy line above)",
+                     vk_device_extensions[i].extensionName);
+      } else if (!from_driver && listed) {
+         provided++;
+         WRAPPER_LOG(info, "  %s is provided by the wrapper (the driver lacks it)",
+                     vk_device_extensions[i].extensionName);
+      }
+   }
+
+   WRAPPER_LOG(info, "Device extensions: %u reported to the application, %u of them "
+                     "the driver's own, %u provided by the wrapper, %u of the driver's "
+                     "withheld by policy",
+               reported, reported - provided, provided, hidden);
 }
 
 /* Strips leading and trailing white space in place; returns the first kept
@@ -660,15 +768,21 @@ VkResult enumerate_physical_device(struct vk_instance *_instance)
             WRAPPER_LOG(info, "Spoofing VK_EXT/KHR_vertex_attribute_divisor (driver has neither)");
          sup_e->EXT_vertex_attribute_divisor = true;
          sup_e->KHR_vertex_attribute_divisor = true;
+         /* Two workarounds from the r44 / r51 days hid extensions the driver has.
+          * What the driver reports is reported (WRAPPER_CONFIG_MALI_HIDE_*). */
+#if WRAPPER_CONFIG_MALI_HIDE_CALIBRATED_TIMESTAMPS
          if (base_e->EXT_calibrated_timestamps) {
             WRAPPER_LOG(info, "Disabling VK_EXT_calibrated_timestamps");
             sup_e->EXT_calibrated_timestamps = false;
          }
+#endif
+#if WRAPPER_CONFIG_MALI_HIDE_EDS_FOR_NON_D3D
          if (!is_d3d) {
             WRAPPER_LOG(info, "Disabling VK_EXT_extended_dynamic_state and VK_EXT_extended_dynamic_state2");
             sup_e->EXT_extended_dynamic_state = false;
             sup_e->EXT_extended_dynamic_state2 = false;
          }
+#endif
       }
 
       /* Samsung Xclipse: vkd3d 3.x needs VK_EXT_dynamic_rendering_unused_attachments
@@ -717,6 +831,8 @@ VkResult enumerate_physical_device(struct vk_instance *_instance)
        * extension filtering and per-driver policy have settled. */
       wrapper_emu_init_physical(pdevice);
 
+      wrapper_log_extension_report(pdevice);
+
       list_addtail(&pdevice->vk.link, &_instance->physical_devices.list);
    }
 
@@ -740,10 +856,22 @@ wrapper_EnumerateDeviceExtensionProperties(VkPhysicalDevice physicalDevice,
                                            uint32_t* pPropertyCount,
                                            VkExtensionProperties* pProperties)
 {
+#if WRAPPER_CONFIG_EXT_LIST_FROM_SUPPORTED_TABLE
+   /* pLayerName is for layers; an ICD is never asked for one (the common code
+    * ignores it too). */
+   VK_FROM_HANDLE(vk_physical_device, pdevice, physicalDevice);
+
+   (void)pLayerName;
+   return wrapper_enumerate_extension_flags(pdevice->supported_extensions.extensions,
+                                            vk_device_extensions,
+                                            VK_DEVICE_EXTENSION_COUNT,
+                                            pPropertyCount, pProperties);
+#else
    return vk_common_EnumerateDeviceExtensionProperties(physicalDevice,
                                                        pLayerName,
                                                        pPropertyCount,
                                                        pProperties);
+#endif
 }
 
 VKAPI_ATTR void VKAPI_CALL

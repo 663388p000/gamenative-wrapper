@@ -497,6 +497,20 @@ wrapper_native_gpu_is_mali(PFN_vkGetInstanceProcAddr get_instance_proc_addr,
                            VkInstance native_instance, VkPhysicalDevice native_device,
                            char *name, size_t name_size);
 
+/* The two-call enumeration of an extension table (vkEnumerate*ExtensionProperties)
+ * straight from the wrapper's own supported-extension flags: entry i of `props`
+ * is listed when supported[i] is true. Unlike Mesa's common enumeration it has no
+ * Android allow-list (see WRAPPER_CONFIG_EXT_LIST_FROM_SUPPORTED_TABLE).
+ * pProperties == NULL: the number of entries is returned in *pPropertyCount.
+ * Otherwise up to *pPropertyCount entries are written, *pPropertyCount becomes the
+ * number written and VK_INCOMPLETE is returned when more were available. */
+VkResult
+wrapper_enumerate_extension_flags(const bool *supported,
+                                  const VkExtensionProperties *props,
+                                  uint32_t count,
+                                  uint32_t *pPropertyCount,
+                                  VkExtensionProperties *pProperties);
+
 /* ---- persistent pipeline cache (wrapper_pipeline_cache.c) ---- */
 struct wrapper_pcache;
 

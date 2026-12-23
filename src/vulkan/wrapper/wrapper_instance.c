@@ -195,6 +195,18 @@ static bool vulkan_library_init(void)
    return ok;
 }
 
+/* Instance extensions the system loader has but that must not be offered. With the
+ * list built from the wrapper's own table (WRAPPER_CONFIG_EXT_LIST_FROM_SUPPORTED_TABLE)
+ * this is the only thing that keeps a name out, so it is explicit:
+ *   VK_GOOGLE_surfaceless_query lets vkGetPhysicalDeviceSurface*() be called with
+ *   VK_NULL_HANDLE; the wrapper answers surface queries itself (wsi_common) and
+ *   has no answer without a surface. */
+static bool
+wrapper_instance_extension_not_offered(const char *name)
+{
+   return strcmp(name, "VK_GOOGLE_surfaceless_query") == 0;
+}
+
 static VkResult wrapper_vulkan_init_locked(void)
 {
    VkExtensionProperties *props;
@@ -238,8 +250,20 @@ static VkResult wrapper_vulkan_init_locked(void)
             break;
       }
 
-      if (idx >= VK_INSTANCE_EXTENSION_COUNT)
+      if (idx >= VK_INSTANCE_EXTENSION_COUNT) {
+         WRAPPER_LOG(info, "Loader instance extension %s is not in this build's "
+                           "extension table: not reported", props[i].extensionName);
          continue;
+      }
+
+      /* Surfaces are the wrapper's own (Mesa WSI): an extension that changes what
+       * a surface query means has to be implemented there. */
+      if (wrapper_instance_extension_not_offered(props[i].extensionName)) {
+         WRAPPER_LOG(info, "Loader instance extension %s is hidden on purpose: the "
+                           "wrapper's own surface code does not implement it",
+                     props[i].extensionName);
+         continue;
+      }
 
       table->extensions[idx] = true;
    }
@@ -291,9 +315,23 @@ wrapper_EnumerateInstanceExtensionProperties(const char* pLayerName,
    if (result != VK_SUCCESS)
       return vk_error(NULL, result);
 
+#if WRAPPER_CONFIG_EXT_LIST_FROM_SUPPORTED_TABLE
+   /* Mesa's vk_enumerate_instance_extension_properties() also asks an Android
+    * allow-list (ANDROID_STRICT builds) and so leaves out instance extensions that
+    * were approved for a later Android release than the one this library is built
+    * for. The table below is what vkCreateInstance accepts (the names the wrapper
+    * must not offer are kept out of it in wrapper_vulkan_init_locked).
+    * pLayerName is ignored, as the common code does. */
+   (void)pLayerName;
+   return wrapper_enumerate_extension_flags(supported_instance_extensions->extensions,
+                                            vk_instance_extensions,
+                                            VK_INSTANCE_EXTENSION_COUNT,
+                                            pPropertyCount, pProperties);
+#else
    return vk_enumerate_instance_extension_properties(supported_instance_extensions,
                                                      pPropertyCount,
                                                      pProperties);
+#endif
 }
 
 static bool

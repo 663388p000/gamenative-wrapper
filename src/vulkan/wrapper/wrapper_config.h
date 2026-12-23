@@ -350,6 +350,61 @@
  * logged (when the diagnostics above are on). */
 #define WRAPPER_CONFIG_MEMORY_SLOW_ALLOC_US 4000u
 
+/* ------------------------------------------------------------------------
+ * Which extensions an application is told about
+ *
+ * vkEnumerateInstanceExtensionProperties / vkEnumerateDeviceExtensionProperties
+ * used to be Mesa's common code. When Mesa is built for Android (ANDROID_STRICT)
+ * that code lists an extension only if it is on a built-in allow-list: every
+ * VK_KHR_*, VK_KHX_*, VK_GOOGLE_* and VK_ANDROID_* name must have been approved
+ * for the Android release the library was compiled for. In current Mesa sources
+ * VK_KHR_maintenance5, VK_KHR_maintenance6, VK_KHR_load_store_op_none and
+ * VK_KHR_calibrated_timestamps need API level 35, VK_KHR_zero_initialize_workgroup_memory
+ * and VK_KHR_pipeline_library 31, and VK_KHR_pipeline_binary and VK_KHR_maintenance7
+ * are not on the list at all (the tree this library is built in may differ; the
+ * wrapper cannot see it). So an extension the driver really has, and that the
+ * wrapper would have accepted at vkCreateDevice, never showed up in the list an
+ * application reads (vulkaninfo, the probe, the requirement checks of DXVK and
+ * vkd3d).
+ *
+ *   WRAPPER_CONFIG_EXT_LIST_FROM_SUPPORTED_TABLE
+ *       1: both lists are built from the wrapper's own table: what the driver
+ *          has, minus what the wrapper hides on purpose, plus what the wrapper
+ *          provides itself. Nothing is listed that vkCreateDevice /
+ *          vkCreateInstance would refuse, and nothing that works is left out.
+ *       0: Mesa's enumeration with its Android allow-list (the old behaviour).
+ *
+ *   WRAPPER_CONFIG_EXT_REPORT_LOG
+ *       1: with WRAPPER_LOG_LEVEL containing "info", one block of lines per
+ *          physical device says how many extensions the driver has, how many
+ *          are reported, and names every extension the driver has but the
+ *          application is not told about (with the reason), and every one the
+ *          wrapper provides on its own.
+ *
+ * Two old Mali workarounds hid extensions the driver has. They date from the
+ * r44 / r51 drivers; the driver on this phone (r54) reports both natively. They
+ * are off now, so the application sees what the driver reports; set a switch to
+ * 1 to hide it again.
+ *
+ *   WRAPPER_CONFIG_MALI_HIDE_CALIBRATED_TIMESTAMPS
+ *       1: VK_EXT_calibrated_timestamps is hidden when the driver has it.
+ *          (VK_KHR_calibrated_timestamps, the same functionality, is reported
+ *          as the driver reports it.)
+ *   WRAPPER_CONFIG_MALI_HIDE_EDS_FOR_NON_D3D
+ *       1: VK_EXT_extended_dynamic_state and VK_EXT_extended_dynamic_state2 are
+ *          hidden from everything that is not DXVK or vkd3d (Zink, vkcube,
+ *          vulkaninfo).
+ *
+ * An extension that misbehaves with one game can also be hidden at run time,
+ * without a rebuild: WRAPPER_EXTENSION_BLACKLIST=VK_EXT_foo,VK_KHR_bar
+ *
+ * Plain compile-time switches: edit the number, rebuild.
+ * ---------------------------------------------------------------------- */
+#define WRAPPER_CONFIG_EXT_LIST_FROM_SUPPORTED_TABLE 1
+#define WRAPPER_CONFIG_EXT_REPORT_LOG 1
+#define WRAPPER_CONFIG_MALI_HIDE_CALIBRATED_TIMESTAMPS 0
+#define WRAPPER_CONFIG_MALI_HIDE_EDS_FOR_NON_D3D 0
+
 /* Central registry of all runtime environment-variable names used by this ZIP.
  * Source files reference these macros; edit names here if the external API ever
  * needs renaming. Values/default behavior are still handled at each call site. */

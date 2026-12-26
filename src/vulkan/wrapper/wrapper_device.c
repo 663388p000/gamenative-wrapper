@@ -18,6 +18,7 @@
 #include "vk_extensions.h"
 #include "vk_queue.h"
 #include "vk_util.h"
+#include "wrapper_nir.h"
 #include "util/list.h"
 #include "util/simple_mtx.h"
 #include "wsi_common_entrypoints.h"
@@ -849,6 +850,14 @@ wrapper_descriptor_kind_of(VkDescriptorType type)
    }
 }
 
+/* With the full emulation every null resource is replaced; with a native
+ * nullDescriptor only the texel buffer views are (null_texel_fixup). */
+static bool
+wrapper_null_replaces(const struct wrapper_device *device, enum wrapper_descriptor_kind kind)
+{
+   return device->emulate_null_descriptor || kind == WRAPPER_DESC_TEXEL_BUFFER;
+}
+
 /* Size of one element of the application's data for a descriptor update template
  * entry of this type (0: the entry holds no resource handle). */
 static size_t
@@ -909,11 +918,15 @@ wrapper_buffer_info_replace_null(const struct wrapper_device *device, VkDescript
  * (vkd3d-proton writes one descriptor per view it creates) and a null resource is
  * the exception, so the common call must not allocate anything. */
 static bool
-wrapper_writes_hold_null(const VkWriteDescriptorSet *writes, uint32_t count)
+wrapper_writes_hold_null(const struct wrapper_device *device,
+                         const VkWriteDescriptorSet *writes, uint32_t count)
 {
    for (uint32_t i = 0; i < count; i++) {
       const VkWriteDescriptorSet *w = &writes[i];
       const uint32_t n = w->descriptorCount;
+
+      if (!wrapper_null_replaces(device, wrapper_descriptor_kind_of(w->descriptorType)))
+         continue;
 
       switch (wrapper_descriptor_kind_of(w->descriptorType)) {
       case WRAPPER_DESC_BUFFER:
@@ -957,6 +970,9 @@ wrapper_writes_without_null(const struct wrapper_device *device, uint32_t count,
    for (uint32_t i = 0; i < count; i++) {
       const VkWriteDescriptorSet *w = &src[i];
       const uint32_t n = w->descriptorCount;
+
+      if (!wrapper_null_replaces(device, wrapper_descriptor_kind_of(w->descriptorType)))
+         continue;
 
       switch (wrapper_descriptor_kind_of(w->descriptorType)) {
       case WRAPPER_DESC_BUFFER: {
@@ -1022,8 +1038,8 @@ wrapper_writes_for_driver(const struct wrapper_device *device, uint32_t count,
                           const VkWriteDescriptorSet *writes, VkWriteDescriptorSet **copy)
 {
    *copy = NULL;
-   if (!device->emulate_null_descriptor || count == 0 ||
-       !wrapper_writes_hold_null(writes, count))
+   if ((!device->emulate_null_descriptor && !device->null_texel_fixup) || count == 0 ||
+       !wrapper_writes_hold_null(device, writes, count))
       return writes;
    *copy = wrapper_writes_without_null(device, count, writes);
    return *copy ? *copy : writes;
@@ -1199,6 +1215,9 @@ wrapper_template_element_replace_null(const struct wrapper_device *device,
 {
    uint8_t *el = data + e->offset + (size_t)j * e->stride;
 
+   if (!wrapper_null_replaces(device, wrapper_descriptor_kind_of(e->type)))
+      return;
+
    switch (wrapper_descriptor_kind_of(e->type)) {
    case WRAPPER_DESC_BUFFER: {
       VkDescriptorBufferInfo bi;
@@ -1249,6 +1268,8 @@ wrapper_template_data_without_null(struct wrapper_device *device, VkDescriptorUp
       return NULL;
 
    for (i = 0; i < rec->entry_count; i++) {
+      if (!wrapper_null_replaces(device, wrapper_descriptor_kind_of(rec->entries[i].type)))
+         continue;
       for (j = 0; j < rec->entries[i].count; j++)
          if (wrapper_template_element_is_null(&rec->entries[i], pData, j))
             break;
@@ -1361,9 +1382,10 @@ wrapper_CmdSetCullMode(VkCommandBuffer commandBuffer, VkCullModeFlags cullMode)
    VK_FROM_HANDLE(wrapper_command_buffer, wcb, commandBuffer);
    if (wcb->device->dispatch_table.CmdSetCullMode)
       wcb->device->dispatch_table.CmdSetCullMode(wcb->dispatch_handle, cullMode);
-   else if (wrapper_lowers_core13(wcb->device) &&
-            wcb->device->dispatch_table.CmdSetCullModeEXT)
+   else if (wcb->device->dispatch_table.CmdSetCullModeEXT)
       wcb->device->dispatch_table.CmdSetCullModeEXT(wcb->dispatch_handle, cullMode);
+   wcb->emu_cull = cullMode;
+   wrapper_emu_face_apply(wcb);
 }
 
 VKAPI_ATTR void VKAPI_CALL
@@ -1372,9 +1394,10 @@ wrapper_CmdSetFrontFace(VkCommandBuffer commandBuffer, VkFrontFace frontFace)
    VK_FROM_HANDLE(wrapper_command_buffer, wcb, commandBuffer);
    if (wcb->device->dispatch_table.CmdSetFrontFace)
       wcb->device->dispatch_table.CmdSetFrontFace(wcb->dispatch_handle, frontFace);
-   else if (wrapper_lowers_core13(wcb->device) &&
-            wcb->device->dispatch_table.CmdSetFrontFaceEXT)
+   else if (wcb->device->dispatch_table.CmdSetFrontFaceEXT)
       wcb->device->dispatch_table.CmdSetFrontFaceEXT(wcb->dispatch_handle, frontFace);
+   wcb->emu_front = frontFace;
+   wrapper_emu_face_apply(wcb);
 }
 
 VKAPI_ATTR void VKAPI_CALL
@@ -1858,6 +1881,7 @@ wrapper_CreateDevice(VkPhysicalDevice physicalDevice,
       return vk_error(physical_device, result);
    }
    device->emu_initialized = true;
+   device->nir_dump_dir = wrapper_nir_init();
 
    if (!wrapper_memory_init_device(device)) {
       WRAPPER_LOG(error, "Failed to create the device memory table");
@@ -1939,6 +1963,7 @@ if (pdf2 && pdf2->features.f) { \
    DISABLE_FEATURE(shaderCullDistance);
    DISABLE_FEATURE(dualSrcBlend);
    DISABLE_FEATURE(multiDrawIndirect);
+   DISABLE_FEATURE(shaderTessellationAndGeometryPointSize);
 
 #undef DISABLE_FEATURE
 
@@ -1955,9 +1980,9 @@ if (pdf2 && pdf2->features.f) { \
    if (device->emu_gs) {
       WRAPPER_LOG(info, "Enabling the native geometryShader feature%s for the %s%s%s emulation",
                   device->emu_gs_point_size ? " (and shaderTessellationAndGeometryPointSize)" : "",
-                  device->emu.fill_mode ? "fillModeNonSolid" : "",
-                  (device->emu.fill_mode && device->emu.cull_distance) ? " + " : "",
-                  device->emu.cull_distance ? "shaderCullDistance" : "");
+                  device->emu.fill_mode ? "fillModeNonSolid " : "",
+                  device->emu.cull_distance ? "shaderCullDistance " : "",
+                  device->emu_xfb_gs ? "transformFeedback strip order" : "");
       wrapper_enable_native_gs(&wrapper_create_info, &gs_features, device->emu_gs_point_size);
    }
 
@@ -2089,8 +2114,15 @@ if (pdf2 && pdf2->features.f) { \
       physical_device->vk.supported_extensions.EXT_robustness2 &&
       !physical_device->base_supported_features.nullDescriptor &&
       device->vk.enabled_features.nullDescriptor;
-   if (device->emulate_null_descriptor) {
-      WRAPPER_LOG(info, "Emulating nullDescriptor with canonical zero resources");
+   /* A native nullDescriptor on Mali returns alpha 1 from a null texel buffer
+    * (the specification asks for zero): those views get the zero view. */
+   device->null_texel_fixup =
+      !device->emulate_null_descriptor && physical_device->is_mali &&
+      device->vk.enabled_features.nullDescriptor;
+   if (device->emulate_null_descriptor || device->null_texel_fixup) {
+      WRAPPER_LOG(info, "%s", device->emulate_null_descriptor
+                     ? "Emulating nullDescriptor with canonical zero resources"
+                     : "nullDescriptor: null texel buffers use a zero-filled view");
       simple_mtx_init(&device->null_template_mutex, mtx_plain);
       device->null_template_table = _mesa_hash_table_u64_create(NULL);
       wrapper_create_null_resources(device);
@@ -3535,6 +3567,10 @@ wrapper_BeginCommandBuffer(VkCommandBuffer commandBuffer,
    wrapper_dynamic_render_objects_reset(wcb);
    if (wcb->device->emulate_push_descriptor)
       wrapper_push_pool_reset_all(wcb);
+   wcb->emu_pipeline = wcb->emu_applied = VK_NULL_HANDLE;
+   wcb->emu_cull = VK_CULL_MODE_NONE;
+   wcb->emu_front = VK_FRONT_FACE_COUNTER_CLOCKWISE;
+   wcb->emu_flip_y = false;
    VkResult begin_result =
       wcb->device->dispatch_table.BeginCommandBuffer(wcb->dispatch_handle,
                                                      pBeginInfo);
@@ -4124,6 +4160,7 @@ wrapper_CreateGraphicsPipelines(VkDevice _device, VkPipelineCache pipelineCache,
    VkResult result = device->dispatch_table.CreateGraphicsPipelines(
       device->dispatch_handle, pipelineCache, createInfoCount, native_infos,
       pAllocator, pPipelines);
+   bool rewritten = native_infos != driver_infos;
 
 #if WRAPPER_CONFIG_PIPELINE_REWRITE && WRAPPER_CONFIG_PIPELINE_REWRITE_RETRY
    /* A rewritten pipeline the driver refuses: build the whole call again from
@@ -4145,9 +4182,13 @@ wrapper_CreateGraphicsPipelines(VkDevice _device, VkPipelineCache pipelineCache,
       result = device->dispatch_table.CreateGraphicsPipelines(
          device->dispatch_handle, pipelineCache, createInfoCount, driver_infos,
          pAllocator, pPipelines);
+      rewritten = false;
    }
 #endif
 #if WRAPPER_CONFIG_PIPELINE_REWRITE
+   if (result >= 0 && rewritten)
+      wrapper_emu_create_face_variants(device, &rewrite, pipelineCache, native_infos,
+                                       pAllocator, pPipelines);
    wrapper_emu_rewrite_free(device, &rewrite);       /* safe when nothing was rewritten */
 #endif
 
@@ -4195,6 +4236,7 @@ wrapper_DestroyPipeline(VkDevice _device, VkPipeline pipeline,
                                   (uint64_t)pipeline);
    simple_mtx_unlock(&device->resource_mutex);
 
+   wrapper_emu_destroy_face_variants(device, pipeline, pAllocator);
    device->dispatch_table.DestroyPipeline(device->dispatch_handle, pipeline,
                                            pAllocator);
    if (dynamic) {
@@ -4918,6 +4960,11 @@ wrapper_CreateShaderModule(VkDevice _device,
    static int wrapper_no_remove_clip_distance = -1;
    static int wrapper_no_patch_OpConstComp = -1;
 
+   /* the application's own SPIR-V, before any patch */
+   if (device->nir_dump_dir)
+      wrapper_nir_dump_module(device->nir_dump_dir, pCreateInfo->pCode,
+                              pCreateInfo->codeSize);
+
    /* Read once.  Shader modules are created on several threads at once; the
     * atomics keep the first reads from racing on the plain ints (every thread
     * computes the same value). */
@@ -5418,6 +5465,8 @@ wrapper_DestroyDevice(VkDevice _device, const VkAllocationCallbacks* pAllocator)
       _mesa_hash_table_u64_destroy(device->push_template_table);
       simple_mtx_destroy(&device->push_mutex);
    }
+   wrapper_nir_finish(device->nir_dump_dir);
+   device->nir_dump_dir = NULL;
    if (device->emu_initialized) {
       wrapper_emu_finish_device(device);
       device->emu_initialized = false;

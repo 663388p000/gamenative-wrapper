@@ -353,6 +353,14 @@ wrapper_emu_init_physical(struct wrapper_physical_device *pdevice)
    sup->multiDrawIndirect = base->multiDrawIndirect || emu->multi_draw_indirect;
    sup->multiDraw = base->multiDraw || emu->multi_draw_ext;
    sup->multiViewport = base->multiViewport || emu->multi_viewport;
+
+   /* Experiment, off by default: WRAPPER_TESS_GS_POINT_SIZE=1 reports point
+    * size from tessellation / geometry stages that the driver does not report.
+    * The shaders reach the driver unchanged and nothing is emulated, so only a
+    * test on the device says whether the compiler honours it. */
+   const char *ps = getenv("WRAPPER_TESS_GS_POINT_SIZE");
+   if (pdevice->is_mali && ps && atoi(ps))
+      sup->shaderTessellationAndGeometryPointSize = true;
    sup->robustBufferAccess2 = base->robustBufferAccess2 || emu->robust_buffer_access2;
    sup->robustImageAccess2 = base->robustImageAccess2 || emu->robust_image_access2;
    if (emu->robust_buffer_access2 || emu->robust_image_access2)
@@ -422,7 +430,8 @@ struct wrapper_emu_shader {
 bool
 wrapper_emu_wants_shaders(const struct wrapper_device *device)
 {
-   return device->emu.clip_distance || device->emu.cull_distance || device->emu.fill_mode;
+   return device->emu.clip_distance || device->emu.cull_distance || device->emu.fill_mode ||
+          device->emu_xfb_gs;
 }
 
 VkResult
@@ -452,13 +461,31 @@ wrapper_emu_init_device(struct wrapper_device *device)
     * enabled (wrapper_device.c, wrapper_enable_native_gs()). Keying this on
     * what the application enabled switched both emulations off for every
     * application that only asks for fillModeNonSolid / shaderCullDistance. */
+   /* The Mali driver captures the odd triangles of a strip in the GL vertex
+    * order, not the Vulkan one: a geometry shader takes over the capture of
+    * strips and fans (WRAPPER_XFB_STRIP_GS=0 turns it off). */
+   const char *xfb_env = getenv("WRAPPER_XFB_STRIP_GS");
+   device->emu_xfb_gs = device->physical->is_mali &&
+                        device->physical->base_supported_features.geometryShader &&
+                        device->vk.enabled_features.transformFeedback &&
+                        (!xfb_env || atoi(xfb_env));
    device->emu_gs = device->physical->base_supported_features.geometryShader &&
-                    (device->emu.cull_distance || device->emu.fill_mode);
+                    (device->emu.cull_distance || device->emu.fill_mode ||
+                     device->emu_xfb_gs);
    device->emu_gs_point_size =
       device->emu_gs &&
       device->physical->base_supported_features.shaderTessellationAndGeometryPointSize;
 
    simple_mtx_init(&device->shader_mutex, mtx_plain);
+
+   if (device->emu.fill_mode && device->emu_gs) {
+      list_inithead(&device->face_list);
+      device->face_table = _mesa_hash_table_u64_create(NULL);
+      if (!device->face_table) {
+         simple_mtx_destroy(&device->shader_mutex);
+         return VK_ERROR_OUT_OF_HOST_MEMORY;
+      }
+   }
 
    if (wrapper_emu_wants_shaders(device)) {
       list_inithead(&device->shader_list);
@@ -481,6 +508,14 @@ shader_free(struct wrapper_emu_shader *s)
    free(s);
 }
 
+/* app pipeline -> its face-culling variants (see the polygonMode section) */
+struct wrapper_face_set {
+   struct list_head link;
+   VkPipeline handle;                          /* the application's */
+   VkPipeline pipeline[WRAPPER_CULL_SIGN_COUNT];
+   struct wrapper_face_state state;
+};
+
 void
 wrapper_emu_finish_device(struct wrapper_device *device)
 {
@@ -493,6 +528,15 @@ wrapper_emu_finish_device(struct wrapper_device *device)
       }
       _mesa_hash_table_u64_destroy(device->shader_table);
       device->shader_table = NULL;
+   }
+   if (device->face_table) {
+      /* sets of pipelines the application never destroyed */
+      list_for_each_entry_safe(struct wrapper_face_set, set, &device->face_list, link) {
+         list_del(&set->link);
+         free(set);
+      }
+      _mesa_hash_table_u64_destroy(device->face_table);
+      device->face_table = NULL;
    }
    simple_mtx_destroy(&device->shader_mutex);
 }
@@ -701,6 +745,211 @@ wrapper_emu_fixup_module(const struct wrapper_device *device, uint32_t **words, 
                            "as the application wrote them", gs.skipped);
       }
    }
+}
+
+/* ------------------------------------------ face culling of polygonMode GS */
+
+/* A wireframe / point geometry shader culls faces itself, and which faces are
+ * front depends on the cull mode, the front face and the sign of the viewport
+ * height. When any of those is dynamic state, the pipeline gets one variant per
+ * outcome and the command buffer binds the matching one. */
+
+static uint32_t
+face_sign(VkCullModeFlags cull, VkFrontFace front, bool flip_y)
+{
+   cull &= VK_CULL_MODE_FRONT_AND_BACK;
+   if (cull == VK_CULL_MODE_NONE)
+      return WRAPPER_CULL_SIGN_NONE;
+   if (cull == VK_CULL_MODE_FRONT_AND_BACK)
+      return WRAPPER_CULL_SIGN_ALL;
+
+   /* see make_gs(): front means det < 0 when front_cw == flip_y */
+   const bool front_negative = (front == VK_FRONT_FACE_CLOCKWISE) == flip_y;
+   const bool cull_negative = cull == VK_CULL_MODE_FRONT_BIT ? front_negative
+                                                             : !front_negative;
+   return cull_negative ? WRAPPER_CULL_SIGN_NEGATIVE : WRAPPER_CULL_SIGN_POSITIVE;
+}
+
+static void
+face_sign_params(uint32_t sign, struct wrapper_spv_gs_params *gp)
+{
+   gp->face_cull = sign == WRAPPER_CULL_SIGN_NONE ? WSPV_FACE_CULL_NONE :
+                   sign == WRAPPER_CULL_SIGN_ALL ? WSPV_FACE_CULL_BOTH : WSPV_FACE_CULL_FRONT;
+   gp->front_cw = false;
+   gp->flip_y = sign == WRAPPER_CULL_SIGN_POSITIVE;
+}
+
+static bool
+face_variants_wanted(const struct wrapper_face_state *st)
+{
+   const VkCullModeFlags cull = st->cull & VK_CULL_MODE_FRONT_AND_BACK;
+
+   return st->dyn_cull ||
+          (cull != VK_CULL_MODE_NONE && cull != VK_CULL_MODE_FRONT_AND_BACK &&
+           (st->dyn_front || st->dyn_viewport));
+}
+
+void
+wrapper_emu_face_apply(struct wrapper_command_buffer *wcb)
+{
+   struct wrapper_device *device = wcb->device;
+   struct wrapper_face_set *set;
+
+   if (wcb->emu_pipeline == VK_NULL_HANDLE || !device->face_table)
+      return;
+   simple_mtx_lock(&device->shader_mutex);
+   set = _mesa_hash_table_u64_search(device->face_table, (uint64_t)wcb->emu_pipeline);
+   simple_mtx_unlock(&device->shader_mutex);
+   if (!set)
+      return;
+
+   const struct wrapper_face_state *st = &set->state;
+   const uint32_t sign =
+      face_sign(st->dyn_cull ? wcb->emu_cull : st->cull,
+                st->dyn_front ? wcb->emu_front : st->front,
+                st->dyn_viewport ? wcb->emu_flip_y : st->flip_y);
+   const VkPipeline p = set->pipeline[sign] ? set->pipeline[sign] : set->handle;
+
+   if (p != wcb->emu_applied) {
+      device->dispatch_table.CmdBindPipeline(wcb->dispatch_handle,
+                                             VK_PIPELINE_BIND_POINT_GRAPHICS, p);
+      wcb->emu_applied = p;
+   }
+}
+
+VKAPI_ATTR void VKAPI_CALL
+wrapper_CmdBindPipeline(VkCommandBuffer commandBuffer, VkPipelineBindPoint pipelineBindPoint,
+                        VkPipeline pipeline)
+{
+   VK_FROM_HANDLE(wrapper_command_buffer, wcb, commandBuffer);
+   struct wrapper_device *device = wcb->device;
+
+   if (pipelineBindPoint == VK_PIPELINE_BIND_POINT_GRAPHICS) {
+      wcb->emu_pipeline = VK_NULL_HANDLE;
+      if (device->face_table &&
+          __atomic_load_n(&device->face_set_count, __ATOMIC_RELAXED)) {
+         struct wrapper_face_set *set;
+
+         simple_mtx_lock(&device->shader_mutex);
+         set = _mesa_hash_table_u64_search(device->face_table, (uint64_t)pipeline);
+         simple_mtx_unlock(&device->shader_mutex);
+         if (set) {
+            wcb->emu_pipeline = pipeline;
+            wcb->emu_applied = VK_NULL_HANDLE;
+            wrapper_emu_face_apply(wcb);
+            return;
+         }
+      }
+   }
+   device->dispatch_table.CmdBindPipeline(wcb->dispatch_handle, pipelineBindPoint, pipeline);
+}
+
+static void
+request_face_variants(struct wrapper_emu_rewrite *rw, uint32_t index,
+                      const struct wrapper_face_state *st, const VkShaderModule *gs,
+                      uint32_t initial)
+{
+   struct wrapper_face_request *r;
+
+   if (rw->face_count == rw->face_cap) {
+      uint32_t cap = rw->face_cap ? rw->face_cap * 2 : 4;
+      r = realloc(rw->faces, cap * sizeof(*r));
+      if (!r)
+         return;
+      rw->faces = r;
+      rw->face_cap = cap;
+   }
+   r = &rw->faces[rw->face_count++];
+   r->index = index;
+   r->initial = initial;
+   r->state = *st;
+   memcpy(r->gs, gs, sizeof(r->gs));
+}
+
+void
+wrapper_emu_create_face_variants(struct wrapper_device *device, struct wrapper_emu_rewrite *rw,
+                                 VkPipelineCache cache,
+                                 const VkGraphicsPipelineCreateInfo *native_infos,
+                                 const VkAllocationCallbacks *alloc,
+                                 const VkPipeline *pipelines)
+{
+   for (uint32_t i = 0; i < rw->face_count; i++) {
+      const struct wrapper_face_request *r = &rw->faces[i];
+      const VkGraphicsPipelineCreateInfo *base = &native_infos[r->index];
+      const VkPipeline handle = pipelines[r->index];
+      VkPipelineShaderStageCreateInfo *stages;
+      struct wrapper_face_set *set;
+      int gs = -1;
+
+      if (handle == VK_NULL_HANDLE)
+         continue;
+      for (uint32_t j = 0; j < base->stageCount; j++)
+         if (base->pStages[j].stage == VK_SHADER_STAGE_GEOMETRY_BIT)
+            gs = j;
+      if (gs < 0)
+         continue;
+
+      set = calloc(1, sizeof(*set));
+      stages = malloc(base->stageCount * sizeof(*stages));
+      if (!set || !stages) {
+         free(set);
+         free(stages);
+         continue;
+      }
+      set->handle = handle;
+      set->state = r->state;
+      set->pipeline[r->initial] = handle;
+
+      for (uint32_t s = 0; s < WRAPPER_CULL_SIGN_COUNT; s++) {
+         if (s == r->initial || r->gs[s] == VK_NULL_HANDLE)
+            continue;
+         VkGraphicsPipelineCreateInfo ci = *base;
+         memcpy(stages, base->pStages, base->stageCount * sizeof(*stages));
+         stages[gs].module = r->gs[s];
+         ci.pStages = stages;
+         ci.flags &= ~VK_PIPELINE_CREATE_DERIVATIVE_BIT;
+         ci.basePipelineHandle = VK_NULL_HANDLE;
+         ci.basePipelineIndex = -1;
+         if (device->dispatch_table.CreateGraphicsPipelines(device->dispatch_handle, cache, 1,
+                                                            &ci, alloc,
+                                                            &set->pipeline[s]) != VK_SUCCESS) {
+            set->pipeline[s] = VK_NULL_HANDLE;
+            EMU_LOG_FIRST(4, "polygonMode: a face-culling variant could not be created");
+         }
+      }
+      free(stages);
+
+      simple_mtx_lock(&device->shader_mutex);
+      _mesa_hash_table_u64_insert(device->face_table, (uint64_t)handle, set);
+      list_add(&set->link, &device->face_list);
+      simple_mtx_unlock(&device->shader_mutex);
+      __atomic_fetch_add(&device->face_set_count, 1, __ATOMIC_RELAXED);
+   }
+}
+
+void
+wrapper_emu_destroy_face_variants(struct wrapper_device *device, VkPipeline pipeline,
+                                  const VkAllocationCallbacks *alloc)
+{
+   struct wrapper_face_set *set;
+
+   if (!device->face_table || pipeline == VK_NULL_HANDLE ||
+       !__atomic_load_n(&device->face_set_count, __ATOMIC_RELAXED))
+      return;
+   simple_mtx_lock(&device->shader_mutex);
+   set = _mesa_hash_table_u64_search(device->face_table, (uint64_t)pipeline);
+   if (set) {
+      _mesa_hash_table_u64_remove(device->face_table, (uint64_t)pipeline);
+      list_del(&set->link);
+   }
+   simple_mtx_unlock(&device->shader_mutex);
+   if (!set)
+      return;
+   for (uint32_t s = 0; s < WRAPPER_CULL_SIGN_COUNT; s++)
+      if (set->pipeline[s] != VK_NULL_HANDLE && set->pipeline[s] != set->handle)
+         device->dispatch_table.DestroyPipeline(device->dispatch_handle, set->pipeline[s], alloc);
+   free(set);
+   __atomic_fetch_sub(&device->face_set_count, 1, __ATOMIC_RELAXED);
 }
 
 /* ------------------------------------------------------ pipeline rewrite */
@@ -946,7 +1195,8 @@ gs_face_state(const struct wrapper_device *device, const VkGraphicsPipelineCreat
  */
 static void
 rewrite_shaders(struct wrapper_device *device, struct wrapper_emu_rewrite *rw,
-                VkGraphicsPipelineCreateInfo *info, VkPolygonMode app_polygon_mode)
+                VkGraphicsPipelineCreateInfo *info, VkPolygonMode app_polygon_mode,
+                uint32_t index)
 {
    const struct wrapper_emu *emu = &device->emu;
    const VkPhysicalDeviceLimits *lim = &device->physical->properties2.properties.limits;
@@ -960,6 +1210,10 @@ rewrite_shaders(struct wrapper_device *device, struct wrapper_emu_rewrite *rw,
    int vs = -1, fs = -1;
    bool extra_stage = false;
    uint32_t prim = 0;
+   struct wrapper_face_state face = {0};
+   VkShaderModule face_gs[WRAPPER_CULL_SIGN_COUNT] = {0};
+   uint32_t face_initial = 0;
+   bool face_variants = false;
    /* what this pipeline got; added to `rw` once the rewrite is committed */
    uint32_t c_clip = 0, c_clip_drop = 0, c_cull = 0, c_cull_drop = 0, c_fill = 0;
 
@@ -1025,15 +1279,111 @@ rewrite_shaders(struct wrapper_device *device, struct wrapper_emu_rewrite *rw,
                          vi.has_clip && vi.clip_count > 0;
    const bool has_cull = emu->cull_distance && !vi.cull_unknown &&
                          vi.has_cull && vi.cull_count > 0;
+   const bool xfb = vi.xfb && !extra_stage;
    const bool want_fill = emu->fill_mode && device->emu_gs && plain && prim == 3 &&
                           (app_polygon_mode == VK_POLYGON_MODE_LINE ||
                            app_polygon_mode == VK_POLYGON_MODE_POINT) &&
                           !has_dynamic_state(info, VK_DYNAMIC_STATE_POLYGON_MODE_EXT);
-   if (!has_clip && !has_cull && !want_fill)
+   /* strips and fans captured by transform feedback: the geometry shader takes
+    * the capture over. A dynamic topology can turn a list into a strip. */
+   bool xfb_adjacency = false;
+   bool want_xfb_gs = false;
+   if (xfb && device->emu_xfb_gs && prim == 3 && info->pInputAssemblyState) {
+      const VkPrimitiveTopology t = info->pInputAssemblyState->topology;
+      xfb_adjacency = t == VK_PRIMITIVE_TOPOLOGY_TRIANGLE_STRIP_WITH_ADJACENCY;
+      want_xfb_gs = xfb_adjacency || t == VK_PRIMITIVE_TOPOLOGY_TRIANGLE_STRIP ||
+                    t == VK_PRIMITIVE_TOPOLOGY_TRIANGLE_FAN ||
+                    has_dynamic_state(info, VK_DYNAMIC_STATE_PRIMITIVE_TOPOLOGY);
+   }
+   if (!has_clip && !has_cull && !want_fill && !want_xfb_gs)
       return;
 
    vsc.code = vss->code;
    vsc.size = vss->size;
+
+   if (xfb) {
+      /* Transform feedback captures the distances too, so they are kept as
+       * float[N] outputs with their XFB decorations, never dropped. No culling
+       * or wireframe geometry shader here: everything must be captured. */
+      uint32_t loc = vi.slots_end, fs_end = 0;
+      uint32_t *vcode = NULL, *fcode = NULL;
+      size_t vsize = 0, fsize = 0;
+
+      if (fs >= 0 && plain) {
+         fss = shader_lookup(device, info->pStages[fs].module);
+         if (fss && wrapper_spv_analyze(fss->code, fss->size, WSPV_FRAGMENT,
+                                        info->pStages[fs].pName, &fi) && fi.found)
+            fs_end = fi.slots_end;
+         else
+            fss = NULL;
+      }
+      if (loc != WSPV_SLOTS_UNKNOWN && fs_end != WSPV_SLOTS_UNKNOWN)
+         loc = MAX2(loc, fs_end);
+
+      if (has_clip) {
+         if (loc != WSPV_SLOTS_UNKNOWN &&
+             wrapper_spv_lower_clip_vs(vsc.code, vsc.size, vs_name, loc, &vcode, &vsize)) {
+            stage_replace(&vsc, vcode, vsize);
+            c_clip++;
+            if (fss && wrapper_spv_lower_clip_fs(fss->code, fss->size, info->pStages[fs].pName,
+                                                 vi.clip_count, loc, &fcode, &fsize))
+               stage_replace(&fsc, fcode, fsize);
+            loc += vi.clip_count;
+         } else if (stage_drop_distance(&vsc, vs_name, false)) {
+            c_clip_drop++;
+         }
+      }
+      if (has_cull) {
+         if (loc != WSPV_SLOTS_UNKNOWN &&
+             wrapper_spv_lower_cull_vs(vsc.code, vsc.size, vs_name, loc, &vcode, &vsize)) {
+            stage_replace(&vsc, vcode, vsize);
+            loc += vi.cull_count;
+         } else {
+            stage_drop_distance(&vsc, vs_name, true);
+         }
+         c_cull_drop++;       /* captured, but no primitive is culled */
+      }
+
+      if (want_xfb_gs) {
+         bool fs_pid = false;
+         if (fs >= 0) {
+            struct wrapper_emu_shader *fsr = shader_lookup(device, info->pStages[fs].module);
+            fs_pid = !fsr || (fsr->scan_flags & WSPV_SCAN_PRIMITIVE_ID) != 0;
+         }
+         struct wrapper_spv_gs_params gp = {
+            .in_prim = 3,
+            .out_mode = WSPV_GS_PASS,
+            .cull_location = WSPV_GS_NO_CULL,
+            .xfb = true,
+            .adjacency = xfb_adjacency,
+            .forward_primitive_id = fs_pid,
+            .shader_int16 = device->vk.enabled_features.shaderInt16,
+            .shader_int64 = device->vk.enabled_features.shaderInt64,
+            .shader_float16 = device->vk.enabled_features.shaderFloat16,
+            .shader_float64 = device->vk.enabled_features.shaderFloat64,
+            .storage_input_output16 = device->vk.enabled_features.storageInputOutput16,
+            .forward_point_size = device->emu_gs_point_size,
+         };
+         uint32_t *gcode = NULL, *stripped = NULL;
+         size_t gsize = 0, ssize = 0;
+
+         if (wrapper_spv_make_gs(vsc.code, vsc.size, vs_name, &gp, &gcode, &gsize) &&
+             wrapper_spv_strip_xfb_vs(vsc.code, vsc.size, vs_name, &stripped, &ssize)) {
+            stage_replace(&vsc, stripped, ssize);
+            gsc.code = gsc.owned = gcode;
+            gsc.size = gsize;
+            gsc.changed = true;
+            EMU_LOG_FIRST(8, "transform feedback: capture moved to a geometry shader (%s)",
+                          xfb_adjacency ? "strip with adjacency" : "strip / fan order");
+         } else {
+            if (gcode)
+               wrapper_spv_free(gcode);
+            EMU_LOG_FIRST(8, "transform feedback: outputs can not be forwarded, the driver's "
+                             "capture order is used");
+         }
+      }
+      goto build;
+   }
 
    /* ---- 1. clip distance ---- */
    if (has_clip) {
@@ -1123,8 +1473,24 @@ rewrite_shaders(struct wrapper_device *device, struct wrapper_emu_rewrite *rw,
       uint32_t out_vertices = gp.out_mode == WSPV_GS_WIRE ? 4 : prim;
       uint32_t out_comps;
 
-      if (want_fill)
+      if (want_fill) {
          gs_face_state(device, info, &gp);
+         if (rs && device->face_table) {
+            face.dyn_cull = has_dynamic_state(info, VK_DYNAMIC_STATE_CULL_MODE);
+            face.dyn_front = has_dynamic_state(info, VK_DYNAMIC_STATE_FRONT_FACE);
+            face.dyn_viewport =
+               has_dynamic_state(info, VK_DYNAMIC_STATE_VIEWPORT) ||
+               has_dynamic_state(info, VK_DYNAMIC_STATE_VIEWPORT_WITH_COUNT);
+            face.cull = rs->cullMode;
+            face.front = rs->frontFace;
+            face.flip_y = gp.flip_y;
+            face_variants = face_variants_wanted(&face);
+            if (face_variants) {
+               face_initial = face_sign(face.cull, face.front, face.flip_y);
+               face_sign_params(face_initial, &gp);
+            }
+         }
+      }
 
       if (!wrapper_spv_analyze(vsc.code, vsc.size, WSPV_VERTEX, vs_name, &cur) || !cur.found ||
           cur.slots_end == WSPV_SLOTS_UNKNOWN) {
@@ -1148,12 +1514,13 @@ rewrite_shaders(struct wrapper_device *device, struct wrapper_emu_rewrite *rw,
           * shader's own outputs -- the clip varyings included */
          uint32_t loc = cur.slots_end, budget, *code = NULL;
          size_t size = 0;
+         const uint32_t vecs = (cur.cull_count + 3) / 4;
 
          budget = MIN2(lim->maxVertexOutputComponents, lim->maxGeometryInputComponents) / 4;
-         if (loc + cur.cull_count > budget) {
+         if (loc + vecs > budget) {
             EMU_LOG_FIRST(8, "cull distance: no room for %u more varyings (%u used, %u available)",
-                          cur.cull_count, loc, budget);
-         } else if (!wrapper_spv_lower_cull_vs(vsc.code, vsc.size, vs_name, loc, &code, &size)) {
+                          vecs, loc, budget);
+         } else if (!wrapper_spv_export_cull_vs(vsc.code, vsc.size, vs_name, loc, &code, &size)) {
             EMU_LOG_FIRST(8, "cull distance: vertex shader pattern not supported");
          } else {
             vs_cull.code = code;
@@ -1200,6 +1567,23 @@ rewrite_shaders(struct wrapper_device *device, struct wrapper_emu_rewrite *rw,
             }
             if (want_fill)
                c_fill++;
+
+            /* the other face-culling outcomes, from the same vertex shader */
+            for (uint32_t sg = 0; face_variants && sg < WRAPPER_CULL_SIGN_COUNT; sg++) {
+               if (sg == face_initial ||
+                   (!face.dyn_cull && (sg == WRAPPER_CULL_SIGN_NONE ||
+                                       sg == WRAPPER_CULL_SIGN_ALL)))
+                  continue;
+               struct wrapper_spv_gs_params vp = gp;
+               uint32_t *vcode = NULL;
+               size_t vsize = 0;
+
+               face_sign_params(sg, &vp);
+               if (wrapper_spv_make_gs(gs_vs->code, gs_vs->size, vs_name, &vp, &vcode, &vsize)) {
+                  rw_make_module(device, rw, "gs_face", vcode, vsize, &face_gs[sg]);
+                  wrapper_spv_free(vcode);
+               }
+            }
             EMU_LOG_FIRST(12, "geometry shader built: %s%s%s, input %s, face cull %u (frontFace %s, "
                               "%s viewport), cull varying %s, primitive id %s, %zu bytes",
                           want_fill ? (gp.out_mode == WSPV_GS_WIRE ? "polygonMode LINE"
@@ -1239,6 +1623,7 @@ gs_done:
                       "the pipeline is created as it is");
    }
 
+build:
    if (!vsc.changed && !fsc.changed && !gsc.changed)
       goto out;
 
@@ -1276,6 +1661,10 @@ gs_done:
       info->stageCount = n;
    }
    info->pStages = stages;
+   if (gm && face_variants) {
+      face_gs[face_initial] = gm;
+      request_face_variants(rw, index, &face, face_gs, face_initial);
+   }
    rw->n_clip += c_clip;
    rw->n_clip_dropped += c_clip_drop;
    rw->n_cull += c_cull;
@@ -1321,7 +1710,8 @@ wrapper_emu_rewrite_graphics(struct wrapper_device *device, uint32_t count,
    memset(rw, 0, sizeof(*rw));
 
    if (!emu->clip_distance && !emu->cull_distance && !emu->fill_mode &&
-       !emu->multi_viewport && !(emu->depth_clamp && device->emu_depth_clip))
+       !emu->multi_viewport && !(emu->depth_clamp && device->emu_depth_clip) &&
+       !device->emu_xfb_gs)
       return infos;
 
    for (uint32_t i = 0; i < count; i++) {
@@ -1334,9 +1724,11 @@ wrapper_emu_rewrite_graphics(struct wrapper_device *device, uint32_t count,
       if (!info_needs_rewrite(device, &infos[i]))
          continue;
 
-      rewrite_shaders(device, rw, &info, mode);
-      rewrite_rasterization(device, rw, &info,
-                            info.stageCount > infos[i].stageCount);
+      const uint32_t fills = rw->n_fill;
+
+      rewrite_shaders(device, rw, &info, mode, i);
+      /* only the polygonMode geometry shader (not the XFB one) allows FILL */
+      rewrite_rasterization(device, rw, &info, rw->n_fill > fills);
       if (emu->multi_viewport)
          rewrite_viewports(rw, &info);
 
@@ -1376,6 +1768,7 @@ wrapper_emu_rewrite_free(struct wrapper_device *device, struct wrapper_emu_rewri
    free(rw->modules);
    free(rw->blocks);
    free(rw->infos);
+   free(rw->faces);
    memset(rw, 0, sizeof(*rw));
 }
 
@@ -1398,6 +1791,8 @@ wrapper_CmdSetViewport(VkCommandBuffer commandBuffer, uint32_t firstViewport,
    VK_FROM_HANDLE(wrapper_command_buffer, wcb, commandBuffer);
    struct wrapper_device *device = wcb->device;
 
+   if (firstViewport == 0 && viewportCount > 0 && pViewports)
+      wcb->emu_flip_y = pViewports[0].height < 0.0f;
    if (device->emu.multi_viewport) {
       if (firstViewport != 0 || viewportCount == 0)
          return;
@@ -1405,6 +1800,7 @@ wrapper_CmdSetViewport(VkCommandBuffer commandBuffer, uint32_t firstViewport,
    }
    device->dispatch_table.CmdSetViewport(wcb->dispatch_handle, firstViewport,
                                          viewportCount, pViewports);
+   wrapper_emu_face_apply(wcb);
 }
 
 VKAPI_ATTR void VKAPI_CALL
@@ -1430,10 +1826,13 @@ wrapper_CmdSetViewportWithCount(VkCommandBuffer commandBuffer, uint32_t viewport
    VK_FROM_HANDLE(wrapper_command_buffer, wcb, commandBuffer);
    struct wrapper_device *device = wcb->device;
 
+   if (viewportCount > 0 && pViewports)
+      wcb->emu_flip_y = pViewports[0].height < 0.0f;
    if (device->emu.multi_viewport)
       viewportCount = MIN2(viewportCount, 1);
    device->dispatch_table.CmdSetViewportWithCount(wcb->dispatch_handle,
                                                   viewportCount, pViewports);
+   wrapper_emu_face_apply(wcb);
 }
 
 VKAPI_ATTR void VKAPI_CALL

@@ -250,6 +250,9 @@ struct wrapper_device {
 
    bool device_fault_enabled;
    bool emulate_null_descriptor;
+   /* native nullDescriptor, but the driver's null texel buffer reads alpha 1:
+    * only VK_NULL_HANDLE buffer views are replaced by the zero view */
+   bool null_texel_fixup;
    bool emulate_imageless_framebuffer;
    bool emulate_push_descriptor;
    bool emu_initialized;
@@ -297,6 +300,13 @@ struct wrapper_device {
    bool emu_depth_clip;
    bool emu_gs;
    bool emu_gs_point_size;
+   /* transform feedback with triangle strips / fans through a geometry shader */
+   bool emu_xfb_gs;
+   /* NIR front end (wrapper_nir.c): dump directory, NULL when off */
+   const char *nir_dump_dir;
+   struct hash_table_u64 *face_table;    /* app pipeline -> struct wrapper_face_set */
+   struct list_head face_list;
+   uint32_t face_set_count;              /* atomic: lets Cmd* skip the lookup    */
    simple_mtx_t shader_mutex;
    struct hash_table_u64 *shader_table;
    struct list_head shader_list;
@@ -318,6 +328,13 @@ struct wrapper_command_buffer {
    struct wrapper_push_pool *push_pools;
    struct list_head dynamic_render_objects;
    bool dynamic_rendering_active;
+   /* Face-culling variants of the polygonMode geometry shader (wrapper_emu.c):
+    * the app's pipeline, the variant the driver has bound, and the dynamic
+    * state that selects one. */
+   VkPipeline emu_pipeline, emu_applied;
+   VkCullModeFlags emu_cull;
+   VkFrontFace emu_front;
+   bool emu_flip_y;
 };
 
 VK_DEFINE_HANDLE_CASTS(wrapper_command_buffer, vk.base, VkCommandBuffer,
@@ -553,6 +570,32 @@ struct wrapper_emu_rewrite {
    uint32_t n_cull, n_cull_dropped;       /* cull distance: geometry shader / ignored  */
    uint32_t n_fill;                       /* polygonMode LINE / POINT as geometry      */
    uint32_t n_depth_clamp, n_viewports;
+   /* pipelines that need face-culling variants (dynamic cull state) */
+   struct wrapper_face_request *faces;
+   uint32_t face_count, face_cap;
+};
+
+/* cull sign of a geometry shader variant: what the determinant test drops */
+enum {
+   WRAPPER_CULL_SIGN_NONE,
+   WRAPPER_CULL_SIGN_NEGATIVE,
+   WRAPPER_CULL_SIGN_POSITIVE,
+   WRAPPER_CULL_SIGN_ALL,
+   WRAPPER_CULL_SIGN_COUNT,
+};
+
+struct wrapper_face_state {
+   bool dyn_cull, dyn_front, dyn_viewport;
+   VkCullModeFlags cull;
+   VkFrontFace front;
+   bool flip_y;
+};
+
+struct wrapper_face_request {
+   uint32_t index;                              /* create info of the call  */
+   VkShaderModule gs[WRAPPER_CULL_SIGN_COUNT];  /* VK_NULL_HANDLE: unneeded */
+   uint32_t initial;                            /* sign of the app's handle */
+   struct wrapper_face_state state;
 };
 
 /* Decides what is emulated, adjusts the advertised features/limits. */
@@ -575,6 +618,17 @@ wrapper_emu_rewrite_graphics(struct wrapper_device *device, uint32_t count,
                              struct wrapper_emu_rewrite *rw);
 void wrapper_emu_rewrite_free(struct wrapper_device *device,
                               struct wrapper_emu_rewrite *rw);
+/* after the driver created the rewritten pipelines, before rewrite_free() */
+void wrapper_emu_create_face_variants(struct wrapper_device *device,
+                                      struct wrapper_emu_rewrite *rw,
+                                      VkPipelineCache cache,
+                                      const VkGraphicsPipelineCreateInfo *native_infos,
+                                      const VkAllocationCallbacks *alloc,
+                                      const VkPipeline *pipelines);
+void wrapper_emu_destroy_face_variants(struct wrapper_device *device, VkPipeline pipeline,
+                                       const VkAllocationCallbacks *alloc);
+/* bind the variant the command buffer's dynamic state asks for */
+void wrapper_emu_face_apply(struct wrapper_command_buffer *wcb);
 
 /* SPIR-V changes every module bound for the driver needs (drops what the GPU
  * can not compile, translates SPV_EXT_shader_viewport_index_layer, ...).

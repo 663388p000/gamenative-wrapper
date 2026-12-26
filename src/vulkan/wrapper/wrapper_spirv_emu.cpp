@@ -35,6 +35,9 @@ enum : uint32_t {
    OpSelectionMerge_ = 247, OpLabel_ = 248, OpBranchConditional_ = 250, OpKill_ = 252,
 };
 enum : uint32_t { DecBuiltIn = 11, DecLocation = 30 };
+enum : uint32_t { DecStream = 29, DecOffset = 35, DecXfbBuffer = 36, DecXfbStride = 37 };
+enum : uint32_t { ExecModeXfb = 11, CapTransformFeedback = 53 };
+enum : uint32_t { OpExecutionModeW_ = 16, OpCompositeConstruct_ = 80, OpReturnW_ = 253 };
 enum : uint32_t { BiClipDistance = 3, BiCullDistance = 4, BiLayer = 9, BiViewportIndex = 10 };
 enum : uint32_t { StInput = 1, StOutput = 3, StPrivate = 6 };
 enum : uint32_t {
@@ -764,6 +767,17 @@ classify(const Module &m, wrapper_spv_stage_info *out, uint32_t builtin, uint32_
    }
 }
 
+/* OpExecutionMode <func> Xfb */
+static bool
+entry_has_xfb(const Module &m, uint32_t func)
+{
+   for (const Inst &in : m.v)
+      if (in.op == OpExecutionModeW_ && in.w.size() >= 2 && in.w[0] == func &&
+          in.w[1] == ExecModeXfb)
+         return true;
+   return false;
+}
+
 static bool
 analyze_module(const Module &m, uint32_t model, const char *name, wrapper_spv_stage_info *out)
 {
@@ -772,6 +786,7 @@ analyze_module(const Module &m, uint32_t model, const char *name, wrapper_spv_st
    if (!m.find_entry(model, name, e))
       return true;
    out->found = true;
+   out->xfb = model == WSPV_VERTEX && entry_has_xfb(m, e.func);
 
    const uint32_t storage = model == WSPV_FRAGMENT ? StInput : StOutput;
    const Inst &ep = m.v[e.inst];
@@ -947,6 +962,10 @@ output_builtin_to_private(Module &m, uint32_t var, uint32_t builtin)
       if (in.op == OpDecorate_ && in.w.size() >= 3 && in.w[0] == var &&
           in.w[1] == DecBuiltIn && in.w[2] == builtin)
          continue;
+      if (in.op == OpDecorate_ && in.w.size() >= 2 && in.w[0] == var &&
+          (in.w[1] == DecOffset || in.w[1] == DecXfbBuffer ||
+           in.w[1] == DecXfbStride || in.w[1] == DecStream))
+         continue;                      /* not valid on a Private variable */
       if (in.op == OpEntryPoint_ && !listed) {
          const size_t first = entry_iface_start(in);
          for (size_t k = in.w.size(); k > first; k--)
@@ -972,7 +991,8 @@ output_builtin_to_private(Module &m, uint32_t var, uint32_t builtin)
  *    into it becomes a store into the new variable.
  */
 static bool
-lower_builtin_vs(Module &m, const char *name, uint32_t builtin, uint32_t cap, uint32_t loc)
+lower_builtin_vs(Module &m, const char *name, uint32_t builtin, uint32_t cap, uint32_t loc,
+                 uint32_t *out_var = nullptr, uint32_t *out_count = nullptr)
 {
    struct Transaction {
       Module &target;
@@ -1032,6 +1052,8 @@ lower_builtin_vs(Module &m, const char *name, uint32_t builtin, uint32_t cap, ui
    uint32_t elemT, n;
    if (!m.arr_info(A, elemT, n) || n == 0)
       return false;
+   if (out_count)
+      *out_count = n;
 
    /*
     * Preflight: the block transformation must not partially modify a
@@ -1065,6 +1087,8 @@ lower_builtin_vs(Module &m, const char *name, uint32_t builtin, uint32_t cap, ui
          return false;
       m.drop_capability_if_unused(cap, builtin);
       m.index();
+      if (out_var)
+         *out_var = V;
       transaction.committed = true;
       return true;
    }
@@ -1076,6 +1100,8 @@ lower_builtin_vs(Module &m, const char *name, uint32_t builtin, uint32_t cap, ui
             in.w = {V, DecLocation, loc};
             m.drop_capability_if_unused(cap, builtin);
             m.index();
+            if (out_var)
+               *out_var = V;
             transaction.committed = true;
             return true;
          }
@@ -1296,8 +1322,33 @@ lower_builtin_vs(Module &m, const char *name, uint32_t builtin, uint32_t cap, ui
       }
    }
 
-   if (!drop)
+   if (!drop) {
       annotations.push_back(Inst(OpDecorate_, {SV, DecLocation, loc}));
+
+      /* A transform feedback capture of the member moves to the new variable:
+       * its Offset (and Stream), and the buffer / stride of the block. */
+      bool captured = false, has_buf = false, has_stride = false;
+      for (const Inst &in : m.v) {
+         if (in.op != OpMemberDecorate_ || in.w.size() < 4 || in.w[0] != S ||
+             in.w[1] != (uint32_t)k)
+            continue;
+         if (in.w[2] == DecOffset)
+            captured = true;
+         if (in.w[2] == DecOffset || in.w[2] == DecStream ||
+             in.w[2] == DecXfbBuffer || in.w[2] == DecXfbStride) {
+            has_buf |= in.w[2] == DecXfbBuffer;
+            has_stride |= in.w[2] == DecXfbStride;
+            annotations.push_back(Inst(OpDecorate_, {SV, in.w[2], in.w[3]}));
+         }
+      }
+      if (captured) {
+         uint32_t lit;
+         if (!has_buf && m.decor(V, DecXfbBuffer, &lit))
+            annotations.push_back(Inst(OpDecorate_, {SV, DecXfbBuffer, lit}));
+         if (!has_stride && m.decor(V, DecXfbStride, &lit))
+            annotations.push_back(Inst(OpDecorate_, {SV, DecXfbStride, lit}));
+      }
+   }
 
    size_t annotation_at = m.annotation_end();
    m.v.insert(m.v.begin() + annotation_at,
@@ -1357,7 +1408,160 @@ lower_builtin_vs(Module &m, const char *name, uint32_t builtin, uint32_t cap, ui
 
    m.index();
    m.drop_capability_if_unused(cap, builtin);
+   if (out_var)
+      *out_var = SV;
    transaction.committed = true;
+   return true;
+}
+
+/*
+ * gl_CullDistance for the culling geometry shader: the array becomes Private,
+ * and before every return of the entry point it is copied into one or two vec4
+ * outputs at `loc`. The geometry shader reads exactly the same types, one
+ * location per vec4 (an array output matched against separate scalar inputs is
+ * not a valid stage interface, and Mali did not link it).
+ */
+static bool
+export_cull_vs(Module &m, const char *name, uint32_t loc)
+{
+   const Module backup = m;
+   uint32_t var = 0, count = 0;
+   Entry e;
+
+   if (!lower_builtin_vs(m, name, BiCullDistance, CapCullDistance, WSPV_LOCATION_NONE,
+                         &var, &count) ||
+       !var || count == 0 || count > 8 || !m.find_entry(WSPV_VERTEX, name, e)) {
+      m = backup;
+      return false;
+   }
+
+   const uint32_t nvec = (count + 3) / 4;
+   Pending P(m);
+   const uint32_t F32 = P.type_f32();
+   uint32_t V4 = P.find(OpTypeVector_, {F32, 4});
+   if (!V4) {
+      V4 = m.new_id();
+      P.list.push_back(Inst(OpTypeVector_, {V4, F32, 4}));
+   }
+   const uint32_t POUT = P.ptr(StOutput, V4);
+   const uint32_t PPRIV = P.ptr(StPrivate, F32);
+   const uint32_t U32 = P.type_u32();
+   const uint32_t ZERO = P.const_f32(0.0f);
+   std::vector<uint32_t> ci(count);
+   for (uint32_t i = 0; i < count; i++)
+      ci[i] = P.constant(U32, i);
+   uint32_t out[2] = {0, 0};
+   for (uint32_t j = 0; j < nvec; j++) {
+      out[j] = m.new_id();
+      P.list.push_back(Inst(OpVariable_, {POUT, out[j], StOutput}));
+   }
+   if (m.id_exhausted || !P.commit()) {
+      m = backup;
+      return false;
+   }
+
+   /* the returns of the entry function (an entry point is never called) */
+   std::vector<Inst> nv;
+   nv.reserve(m.v.size() + 32);
+   bool in_entry = false;
+   uint32_t returns = 0;
+   for (const Inst &in : m.v) {
+      if (in.op == OpFunction_ && in.w.size() >= 2)
+         in_entry = in.w[1] == e.func;
+      if (in_entry && in.op == OpReturnW_) {
+         returns++;
+         for (uint32_t j = 0; j < nvec; j++) {
+            uint32_t c[4];
+            for (uint32_t x = 0; x < 4; x++) {
+               const uint32_t i = j * 4 + x;
+               if (i < count) {
+                  const uint32_t ptr = m.new_id(), val = m.new_id();
+                  nv.push_back(Inst(OpAccessChain_, {PPRIV, ptr, var, ci[i]}));
+                  nv.push_back(Inst(OpLoad_, {F32, val, ptr}));
+                  c[x] = val;
+               } else {
+                  c[x] = ZERO;
+               }
+            }
+            const uint32_t vec = m.new_id();
+            nv.push_back(Inst(OpCompositeConstruct_, {V4, vec, c[0], c[1], c[2], c[3]}));
+            nv.push_back(Inst(OpStore_, {out[j], vec}));
+         }
+      }
+      nv.push_back(in);
+   }
+   if (!returns || m.id_exhausted) {
+      m = backup;
+      return false;
+   }
+   m.v.swap(nv);
+
+   size_t at = m.annotation_end();
+   for (uint32_t j = 0; j < nvec; j++)
+      m.v.insert(m.v.begin() + at + j, Inst(OpDecorate_, {out[j], DecLocation, loc + j}));
+   m.index();
+   if (!m.find_entry(WSPV_VERTEX, name, e)) {
+      m = backup;
+      return false;
+   }
+   for (uint32_t j = 0; j < nvec; j++)
+      m.v[e.inst].w.push_back(out[j]);
+   if (m.hdr[1] >= 0x00010400)
+      m.v[e.inst].w.push_back(var);   /* Private variables are listed since 1.4 */
+   m.index();
+   return true;
+}
+
+/* Removes transform feedback from a vertex shader whose capture moved to a
+ * generated geometry shader. Offset is also a buffer layout decoration, so it
+ * only goes from Output variables and the block types they use. */
+static bool
+strip_xfb_vs(Module &m, const char *name)
+{
+   Entry e;
+   if (!m.find_entry(WSPV_VERTEX, name, e) || !entry_has_xfb(m, e.func))
+      return false;
+
+   std::unordered_set<uint32_t> out_vars, out_structs;
+   for (const Inst &in : m.v) {
+      VarInfo vi;
+      if (in.op != OpVariable_ || in.w.size() < 3 || !m.var_info(in.w[1], vi) ||
+          vi.storage != StOutput)
+         continue;
+      out_vars.insert(vi.id);
+      uint32_t t = vi.pointee;
+      const Inst *d = m.def(t);
+      while (d && d->op == OpTypeArray_) {
+         t = d->w[1];
+         d = m.def(t);
+      }
+      if (d && d->op == OpTypeStruct_)
+         out_structs.insert(t);
+   }
+
+   auto xfb_deco = [](uint32_t d) {
+      return d == DecOffset || d == DecXfbBuffer || d == DecXfbStride || d == DecStream;
+   };
+   std::vector<Inst> nv;
+   nv.reserve(m.v.size());
+   for (const Inst &in : m.v) {
+      if (in.op == OpCapability_ && !in.w.empty() && in.w[0] == CapTransformFeedback)
+         continue;
+      if (in.op == OpExecutionModeW_ && in.w.size() >= 2 && in.w[1] == ExecModeXfb)
+         continue;
+      if (in.op == OpDecorate_ && in.w.size() >= 2 && out_vars.count(in.w[0]) &&
+          xfb_deco(in.w[1]))
+         continue;
+      if (in.op == OpDecorate_ && in.w.size() >= 2 && out_structs.count(in.w[0]) &&
+          xfb_deco(in.w[1]))
+         continue;
+      if (in.op == OpMemberDecorate_ && in.w.size() >= 3 && out_structs.count(in.w[0]) &&
+          xfb_deco(in.w[2]))
+         continue;
+      nv.push_back(in);
+   }
+   m.v.swap(nv);
+   m.index();
    return true;
 }
 
@@ -1548,6 +1752,7 @@ enum : uint32_t {
    ExecInvocations = 0, ExecOutputVertices = 26, ExecOutputPoints = 27,
    ExecOutputLineStrip = 28, ExecOutputTriangleStrip = 29,
    ExecInputPoints = 19, ExecInputLines = 20, ExecInputTriangles = 22,
+   ExecInputTrianglesAdjacency = 23,
 };
 enum : uint32_t { ModelGeometry = 3 };
 
@@ -1847,7 +2052,25 @@ struct GsGen {
 struct GsIface {
    bool has_pos = false, has_psize = false;
    std::vector<GsUser> users;
+   /* transform feedback: (decoration, literal) of the built-in block */
+   typedef std::vector<std::pair<uint32_t, uint32_t>> Decos;
+   Decos pos_decos, psize_decos, blk_decos;
+   bool psize_captured = false;
+
+   static void add(Decos &d, uint32_t deco, uint32_t lit)
+   {
+      for (const auto &e : d)
+         if (e.first == deco)
+            return;
+      d.push_back({deco, lit});
+   }
 };
+
+static bool
+is_xfb_deco(uint32_t d)
+{
+   return d == DecOffset || d == DecXfbBuffer || d == DecXfbStride || d == DecStream;
+}
 
 static bool
 gs_builtin_type_ok(const Module &m, uint32_t builtin, uint32_t type)
@@ -1897,6 +2120,22 @@ gs_collect(const Module &m, const Entry &e, GsIface &g, const wrapper_spv_gs_par
             g.has_psize = true;
          else
             return false;    /* Layer, ViewportIndex, ... */
+         if (p.xfb) {
+            for (const Inst &in : m.v) {
+               if (in.op != OpDecorate_ || in.w.size() < 3 || in.w[0] != vi.id ||
+                   !is_xfb_deco(in.w[1]))
+                  continue;
+               if (in.w[1] == DecStream && in.w[2] != 0)
+                  return false;
+               if (in.w[1] == DecOffset) {
+                  GsIface::add(bi == BiPosition ? g.pos_decos : g.psize_decos,
+                               DecOffset, in.w[2]);
+                  g.psize_captured |= bi == BiPointSize;
+               } else if (in.w[1] != DecStream) {
+                  GsIface::add(g.blk_decos, in.w[1], in.w[2]);
+               }
+            }
+         }
          continue;
       }
 
@@ -1928,6 +2167,26 @@ gs_collect(const Module &m, const Entry &e, GsIface &g, const wrapper_spv_gs_par
                g.has_psize = true;
             else
                return false;
+            if (p.xfb) {
+               for (const Inst &in : m.v) {
+                  if (in.op != OpMemberDecorate_ || in.w.size() < 4 ||
+                      in.w[0] != t->w[0] || in.w[1] != mi || !is_xfb_deco(in.w[2]))
+                     continue;
+                  if (in.w[2] == DecStream && in.w[3] != 0)
+                     return false;
+                  if (in.w[2] == DecOffset) {
+                     GsIface::add(bi == BiPosition ? g.pos_decos : g.psize_decos,
+                                  DecOffset, in.w[3]);
+                     g.psize_captured |= bi == BiPointSize;
+                  } else if (in.w[2] != DecStream) {
+                     GsIface::add(g.blk_decos, in.w[2], in.w[3]);
+                  }
+               }
+               for (const Inst &in : m.v)
+                  if (in.op == OpDecorate_ && in.w.size() >= 3 && in.w[0] == vi.id &&
+                      (in.w[1] == DecXfbBuffer || in.w[1] == DecXfbStride))
+                     GsIface::add(g.blk_decos, in.w[1], in.w[2]);
+            }
          }
          continue;
       }
@@ -1966,13 +2225,22 @@ gs_collect(const Module &m, const Entry &e, GsIface &g, const wrapper_spv_gs_par
             break;
          case DecBuiltIn:
             return false;
+         case DecOffset:
+         case DecXfbBuffer:
+         case DecXfbStride:
+         case DecStream:
+            if (!p.xfb || in.w.size() != 3 || (in.w[1] == DecStream && in.w[2] != 0))
+               return false;
+            if (in.w[1] != DecStream)
+               u.out_decos.push_back(in);
+            break;
          default:
-            return false;       /* XFB, Index, ... : not something we can forward */
+            return false;       /* Index, ... : not something we can forward */
          }
       }
       g.users.push_back(std::move(u));
    }
-   return g.has_pos;
+   return g.has_pos || p.xfb;
 }
 
 static bool
@@ -1998,12 +2266,17 @@ make_gs(const Module &vs, const char *entry, const wrapper_spv_gs_params &p,
       return false;
    if (p.out_mode != WSPV_GS_PASS && p.in_prim != 3)
       return false;
+   if (p.adjacency && p.in_prim != 3)
+      return false;
+   if (p.xfb && (p.out_mode != WSPV_GS_PASS || p.cull_location != WSPV_GS_NO_CULL))
+      return false;
    if (p.face_cull > WSPV_FACE_CULL_BOTH)
       return false;
    if (!vs.find_entry(WSPV_VERTEX, entry, e) || !gs_collect(vs, e, g, p))
       return false;
 
-   const uint32_t nverts = p.in_prim;                 /* vertices per input primitive */
+   const uint32_t nverts = p.in_prim;                 /* vertices per primitive */
+   const uint32_t nverts_in = p.adjacency ? 6 : nverts;
    const uint32_t max_out = p.out_mode == WSPV_GS_WIRE ? 4 : nverts;
 
    /*
@@ -2023,24 +2296,31 @@ make_gs(const Module &vs, const char *entry, const wrapper_spv_gs_params &p,
       return false;
 
    const bool cull = p.cull_location != WSPV_GS_NO_CULL;
+   const uint32_t cull_vecs = cull ? (p.cull_count + 3) / 4 : 0;
    if (cull) {
-      bool found = false;
-      for (size_t i = 0; i < g.users.size(); i++) {
-         uint32_t elem, n;
-         const Inst *el;
-         if (g.users[i].location == p.cull_location &&
-             vs.arr_info(g.users[i].type, elem, n) && n == p.cull_count &&
-             (el = vs.def(elem)) && el->op == OpTypeFloat_ &&
+      uint32_t found = 0;
+      for (size_t i = 0; i < g.users.size();) {
+         const Inst *t = vs.def(g.users[i].type), *el;
+         if (g.users[i].location >= p.cull_location &&
+             g.users[i].location < p.cull_location + cull_vecs &&
+             t && t->op == OpTypeVector_ && t->w.size() == 3 && t->w[2] == 4 &&
+             (el = vs.def(t->w[1])) && el->op == OpTypeFloat_ &&
              el->w.size() == 2 && el->w[1] == 32) {
             g.users.erase(g.users.begin() + i);       /* consumed, not forwarded */
-            found = true;
-            break;
+            found++;
+         } else {
+            i++;
          }
       }
-      if (!found)
+      if (found != cull_vecs)
          return false;
    }
+   if (p.xfb && g.psize_captured && !p.forward_point_size)
+      return false;            /* the capture needs a PointSize the GS can't write */
    const bool psize = g.has_psize && p.forward_point_size;
+   const bool pos = g.has_pos;
+   const bool block = pos || psize;
+   const uint32_t psize_member = pos ? 1 : 0;
    const bool pid = p.forward_primitive_id;
 
    GsGen gen(vs);
@@ -2058,38 +2338,41 @@ make_gs(const Module &vs, const char *entry, const wrapper_spv_gs_params &p,
     * makes them: the type that is the array element on the input side is not
     * the type of the output variable.
     */
-   const uint32_t blk_in = gen.new_id(), blk_out = gen.new_id();
-   for (uint32_t b : { blk_in, blk_out }) {
-      Inst s;
-      s.op = OpTypeStruct_;
-      s.w = {b, t_vec4};
-      if (psize)
-         s.w.push_back(t_f32);
-      gen.globals.push_back(s);
+   uint32_t blk_in = 0, blk_out = 0, gl_in = 0, gl_out = 0;
+   if (block) {
+      blk_in = gen.new_id();
+      blk_out = gen.new_id();
+      for (uint32_t b : { blk_in, blk_out }) {
+         Inst s;
+         s.op = OpTypeStruct_;
+         s.w = {b};
+         if (pos)
+            s.w.push_back(t_vec4);
+         if (psize)
+            s.w.push_back(t_f32);
+         gen.globals.push_back(s);
+      }
+      const uint32_t blk_arr = gen.array_of(blk_in, nverts_in);
+      gl_in = gen.new_id();
+      gl_out = gen.new_id();
+      gen.globals.push_back(Inst(OpVariable_, {gen.ptr(StInput, blk_arr), gl_in, StInput}));
+      gen.globals.push_back(Inst(OpVariable_, {gen.ptr(StOutput, blk_out), gl_out, StOutput}));
    }
-   const uint32_t blk_arr = gen.array_of(blk_in, nverts);
-   const uint32_t gl_in = gen.new_id(), gl_out = gen.new_id();
-   gen.globals.push_back(Inst(OpVariable_, {gen.ptr(StInput, blk_arr), gl_in, StInput}));
-   gen.globals.push_back(Inst(OpVariable_, {gen.ptr(StOutput, blk_out), gl_out, StOutput}));
 
-   /* inputs: one [nverts] array per forwarded varying */
+   /* inputs: one [nverts_in] array per forwarded varying */
    for (GsUser &u : g.users) {
       u.in_var = gen.new_id();
       gen.globals.push_back(Inst(OpVariable_,
-         {gen.ptr(StInput, gen.array_of(u.type, nverts)), u.in_var, StInput}));
+         {gen.ptr(StInput, gen.array_of(u.type, nverts_in)), u.in_var, StInput}));
    }
 
-   /*
-    * The cull distances: one float[nverts] input per plane, at its own
-    * location. The vertex shader exports float[N] at cull_location; reading
-    * that as float[nverts][N] would make an array of arrays of the interface,
-    * which is a shape of its own for a driver's compiler.
-    */
+   /* the cull distances: the vec4(s) wrapper_spv_export_cull_vs() writes, the
+    * same types on both sides of the interface */
    std::vector<uint32_t> cull_in;
-   for (uint32_t k = 0; cull && k < p.cull_count; k++) {
+   for (uint32_t j = 0; j < cull_vecs; j++) {
       cull_in.push_back(gen.new_id());
       gen.globals.push_back(Inst(OpVariable_,
-         {gen.ptr(StInput, gen.array_of(t_f32, nverts)), cull_in.back(), StInput}));
+         {gen.ptr(StInput, gen.array_of(t_vec4, nverts_in)), cull_in.back(), StInput}));
    }
 
    /* outputs: the vertex shader's own variables, same type, same decorations */
@@ -2112,7 +2395,7 @@ make_gs(const Module &vs, const char *entry, const wrapper_spv_gs_params &p,
       p_in_user[i] = gen.ptr(StInput, g.users[i].type);
 
    /* signed int indices (member of a block, vertex of the primitive) */
-   std::vector<uint32_t> ci(std::max<uint32_t>(nverts, 2));
+   std::vector<uint32_t> ci(std::max<uint32_t>(nverts_in, 4));
    for (uint32_t i = 0; i < ci.size(); i++)
       ci[i] = gen.constant_i32(i);
    const uint32_t zero_f = (cull || face_test) ? gen.constant(t_f32, 0) : 0;
@@ -2147,7 +2430,8 @@ make_gs(const Module &vs, const char *entry, const wrapper_spv_gs_params &p,
          uint32_t all_neg = 0;
          for (uint32_t i = 0; i < nverts; i++) {
             uint32_t ptr_id = gen.new_id(), val = gen.new_id(), neg = gen.new_id();
-            I(OpAccessChain_, {p_in_f32, ptr_id, cull_in[k], ci[i]});
+            const uint32_t v = p.adjacency ? 2 * i : i;
+            I(OpAccessChain_, {p_in_f32, ptr_id, cull_in[k / 4], ci[v], ci[k % 4]});
             I(OpLoad_, {t_f32, val, ptr_id});
             I(OpFOrdLessThan_, {t_bool, neg, val, zero_f});
             if (!all_neg) {
@@ -2176,7 +2460,7 @@ make_gs(const Module &vs, const char *entry, const wrapper_spv_gs_params &p,
 
       for (uint32_t i = 0; i < 3; i++) {
          uint32_t a = gen.new_id(), v = gen.new_id();
-         I(OpAccessChain_, {p_in_vec4, a, gl_in, ci[i], ci[0]});
+         I(OpAccessChain_, {p_in_vec4, a, gl_in, ci[p.adjacency ? 2 * i : i], ci[0]});
          I(OpLoad_, {t_vec4, v, a});
          x[i] = gen.new_id();
          y[i] = gen.new_id();
@@ -2228,17 +2512,22 @@ make_gs(const Module &vs, const char *entry, const wrapper_spv_gs_params &p,
       I(OpLabel_, {emit_label});
    }
 
-   auto emit_vertex = [&](uint32_t i) {
-      uint32_t a = gen.new_id(), v = gen.new_id(), b = gen.new_id();
-      I(OpAccessChain_, {p_in_vec4, a, gl_in, ci[i], ci[0]});
-      I(OpLoad_, {t_vec4, v, a});
-      I(OpAccessChain_, {p_out_vec4, b, gl_out, ci[0]});
-      I(OpStore_, {b, v});
+   auto emit_vertex = [&](uint32_t pv) {
+      /* the input vertex of primitive vertex pv (adjacency: 0, 2, 4) */
+      const uint32_t i = p.adjacency ? 2 * pv : pv;
+      uint32_t a, v, b;
+      if (pos) {
+         a = gen.new_id(); v = gen.new_id(); b = gen.new_id();
+         I(OpAccessChain_, {p_in_vec4, a, gl_in, ci[i], ci[0]});
+         I(OpLoad_, {t_vec4, v, a});
+         I(OpAccessChain_, {p_out_vec4, b, gl_out, ci[0]});
+         I(OpStore_, {b, v});
+      }
       if (psize) {
          a = gen.new_id(); v = gen.new_id(); b = gen.new_id();
-         I(OpAccessChain_, {p_in_f32, a, gl_in, ci[i], ci[1]});
+         I(OpAccessChain_, {p_in_f32, a, gl_in, ci[i], ci[psize_member]});
          I(OpLoad_, {t_f32, v, a});
-         I(OpAccessChain_, {p_out_f32, b, gl_out, ci[1]});
+         I(OpAccessChain_, {p_out_f32, b, gl_out, ci[psize_member]});
          I(OpStore_, {b, v});
       }
       for (size_t n = 0; n < g.users.size(); n++) {
@@ -2302,6 +2591,8 @@ make_gs(const Module &vs, const char *entry, const wrapper_spv_gs_params &p,
 
    mod.push_back(Inst(OpCapability_, {CapShader}));
    mod.push_back(Inst(OpCapability_, {CapGeometry}));
+   if (p.xfb)
+      mod.push_back(Inst(OpCapability_, {CapTransformFeedback}));
 
    bool has_int16 = false;
    bool has_float16 = false;
@@ -2341,8 +2632,10 @@ make_gs(const Module &vs, const char *entry, const wrapper_spv_gs_params &p,
       ep.w = {ModelGeometry, main_id};
       std::vector<uint32_t> name = str_words("main");
       ep.w.insert(ep.w.end(), name.begin(), name.end());
-      ep.w.push_back(gl_in);
-      ep.w.push_back(gl_out);
+      if (block) {
+         ep.w.push_back(gl_in);
+         ep.w.push_back(gl_out);
+      }
       if (pid) {
          ep.w.push_back(pid_in);
          ep.w.push_back(pid_out);
@@ -2357,7 +2650,8 @@ make_gs(const Module &vs, const char *entry, const wrapper_spv_gs_params &p,
    }
 
    const uint32_t in_mode = p.in_prim == 1 ? ExecInputPoints :
-                            p.in_prim == 2 ? ExecInputLines : ExecInputTriangles;
+                            p.in_prim == 2 ? ExecInputLines :
+                            p.adjacency ? ExecInputTrianglesAdjacency : ExecInputTriangles;
    uint32_t out_mode;
    if (p.out_mode == WSPV_GS_WIRE)
       out_mode = ExecOutputLineStrip;
@@ -2370,20 +2664,35 @@ make_gs(const Module &vs, const char *entry, const wrapper_spv_gs_params &p,
    mod.push_back(Inst(OpExecutionMode_, {main_id, ExecInvocations, 1}));
    mod.push_back(Inst(OpExecutionMode_, {main_id, out_mode}));
    mod.push_back(Inst(OpExecutionMode_, {main_id, ExecOutputVertices, max_out}));
+   if (p.xfb)
+      mod.push_back(Inst(OpExecutionMode_, {main_id, ExecModeXfb}));
 
    /* annotations */
-   for (uint32_t b : { blk_in, blk_out }) {
-      mod.push_back(Inst(OpDecorate_, {b, DecBlock}));
-      mod.push_back(Inst(OpMemberDecorate_, {b, 0, DecBuiltIn, BiPosition}));
+   if (block) {
+      for (uint32_t b : { blk_in, blk_out }) {
+         mod.push_back(Inst(OpDecorate_, {b, DecBlock}));
+         if (pos)
+            mod.push_back(Inst(OpMemberDecorate_, {b, 0, DecBuiltIn, BiPosition}));
+         if (psize)
+            mod.push_back(Inst(OpMemberDecorate_, {b, psize_member, DecBuiltIn, BiPointSize}));
+      }
+      /* the capture of the built-ins, on the output block */
+      if (pos)
+         for (const auto &d : g.pos_decos)
+            mod.push_back(Inst(OpMemberDecorate_, {blk_out, 0, d.first, d.second}));
       if (psize)
-         mod.push_back(Inst(OpMemberDecorate_, {b, 1, DecBuiltIn, BiPointSize}));
+         for (const auto &d : g.psize_decos)
+            mod.push_back(Inst(OpMemberDecorate_, {blk_out, psize_member, d.first, d.second}));
+      if (!g.pos_decos.empty() || !g.psize_decos.empty())
+         for (const auto &d : g.blk_decos)
+            mod.push_back(Inst(OpDecorate_, {gl_out, d.first, d.second}));
    }
    if (pid) {
       mod.push_back(Inst(OpDecorate_, {pid_in, DecBuiltIn, BiPrimitiveId}));
       mod.push_back(Inst(OpDecorate_, {pid_out, DecBuiltIn, BiPrimitiveId}));
    }
-   for (uint32_t k = 0; k < cull_in.size(); k++)
-      mod.push_back(Inst(OpDecorate_, {cull_in[k], DecLocation, p.cull_location + k}));
+   for (uint32_t j = 0; j < cull_in.size(); j++)
+      mod.push_back(Inst(OpDecorate_, {cull_in[j], DecLocation, p.cull_location + j}));
    for (const GsUser &u : g.users) {
       mod.push_back(Inst(OpDecorate_, {u.in_var, DecLocation, u.location}));
       for (uint32_t c : u.in_decos)
@@ -2969,6 +3278,30 @@ wrapper_spv_lower_cull_vs(const uint32_t *code, size_t size_bytes, const char *e
    if (!m.parse(code, size_bytes / 4))
       return false;
    if (!lower_builtin_vs(m, entry, BiCullDistance, CapCullDistance, location))
+      return false;
+   return emit(m, out, out_size_bytes);
+}
+
+extern "C" bool
+wrapper_spv_export_cull_vs(const uint32_t *code, size_t size_bytes, const char *entry,
+                           uint32_t location, uint32_t **out, size_t *out_size_bytes)
+{
+   if (!code || !entry || !out || (size_bytes & 3) || location == WSPV_LOCATION_NONE)
+      return false;
+   Module m;
+   if (!m.parse(code, size_bytes / 4) || !export_cull_vs(m, entry, location))
+      return false;
+   return emit(m, out, out_size_bytes);
+}
+
+extern "C" bool
+wrapper_spv_strip_xfb_vs(const uint32_t *code, size_t size_bytes, const char *entry,
+                         uint32_t **out, size_t *out_size_bytes)
+{
+   if (!code || !entry || !out || (size_bytes & 3))
+      return false;
+   Module m;
+   if (!m.parse(code, size_bytes / 4) || !strip_xfb_vs(m, entry))
       return false;
    return emit(m, out, out_size_bytes);
 }

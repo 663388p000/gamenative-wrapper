@@ -37,6 +37,7 @@ struct wrapper_spv_stage_info {
    bool cull_unknown;        /* CullDistance exists but has an unsupported type  */
    bool has_viewport_index;  /* writes ViewportIndex                             */
    bool has_layer;           /* writes Layer                                     */
+   bool xfb;                 /* VS: the entry point has the Xfb execution mode   */
    /* first user location after every non-builtin Output (VS) / Input (FS)
     * variable of the entry point, WSPV_SLOTS_UNKNOWN if it can't be computed. */
    uint32_t slots_end;
@@ -90,8 +91,8 @@ bool wrapper_spv_lower_clip_fs(const uint32_t *code, size_t size_bytes,
  *   WSPV_GS_WIRE    triangle -> closed line strip     (polygonMode LINE)
  *   WSPV_GS_POINTS  triangle -> its three corners     (polygonMode POINT)
  * With cull_location set it first drops the primitive when, for one plane of
- * the float[cull_count] varying at that location (written by
- * wrapper_spv_lower_cull_vs), every vertex is negative -- gl_CullDistance.
+ * the cull vec4 varying(s) at that location (written by
+ * wrapper_spv_export_cull_vs), every vertex is negative -- gl_CullDistance.
  * Refuses (false) anything it can not forward exactly: struct varyings,
  * Layer / ViewportIndex builtins, a ClipDistance / CullDistance the vertex
  * shader still writes. (Distances it merely declares -- glslang's default
@@ -110,6 +111,13 @@ bool wrapper_spv_lower_clip_fs(const uint32_t *code, size_t size_bytes,
 
 struct wrapper_spv_gs_params {
    uint32_t in_prim;            /* 1 points, 2 lines, 3 triangles               */
+   /* Transform feedback forwarding (out_mode must be PASS, no culling): the
+    * vertex shader's XFB decorations move to the geometry shader's outputs, so
+    * the capture order is the geometry shader's emission order (the Vulkan
+    * order for strips and fans). The vertex shader must be run through
+    * wrapper_spv_strip_xfb_vs() afterwards. */
+   bool xfb;
+   bool adjacency;              /* in_prim 3 only: triangles_adjacency input    */
    uint32_t out_mode;           /* WSPV_GS_*; WIRE/POINTS need in_prim == 3     */
    uint32_t cull_location;      /* WSPV_GS_NO_CULL if there is nothing to cull  */
    uint32_t cull_count;
@@ -136,6 +144,22 @@ struct wrapper_spv_gs_params {
 
    bool forward_point_size;     /* the device can write PointSize from a GS     */
 };
+
+/* The vertex shader of a transform feedback pipeline whose capture moved to a
+ * generated geometry shader: no Xfb execution mode, no XFB decorations on its
+ * outputs, no TransformFeedback capability. */
+bool wrapper_spv_strip_xfb_vs(const uint32_t *code, size_t size_bytes,
+                              const char *entry, uint32_t **out,
+                              size_t *out_size_bytes);
+
+/* gl_CullDistance for the culling geometry shader: the vertex shader writes it
+ * to a private array and exports it as vec4 varyings at `location`,
+ * location + 1 (count <= 4: one vec4), filled right before every return of the
+ * entry point. wrapper_spv_lower_cull_vs() instead exports the float[N] array
+ * itself (kept for transform feedback captures). */
+bool wrapper_spv_export_cull_vs(const uint32_t *code, size_t size_bytes,
+                                const char *entry, uint32_t location,
+                                uint32_t **out, size_t *out_size_bytes);
 
 bool wrapper_spv_make_gs(const uint32_t *code, size_t size_bytes,
                          const char *vs_entry,

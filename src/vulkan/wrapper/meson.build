@@ -71,6 +71,7 @@ wrapper_files = files(
   'wrapper_emu.c',
   'wrapper_multidraw.c',
   'wrapper_spirv_emu.cpp',
+  'wrapper_nir.c',
   'wrapper_instance.c',
   'graphicsenv_hook.cpp',
   'spirv_patcher.cpp',
@@ -82,6 +83,8 @@ wrapper_deps = [
   idep_vulkan_lite_runtime,
   idep_vulkan_util,
   idep_vulkan_wsi,
+  idep_nir,
+  idep_vtn,
   dep_android,
 ]
 

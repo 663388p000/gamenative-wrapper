@@ -23,15 +23,15 @@
 
 #include "spirv_builder.h"
 
-#include "../../gallium/auxiliary/util/macros.h"
-#include "../../gallium/auxiliary/util/set.h"
-#include "../../gallium/auxiliary/util/ralloc.h"
-#include "../../gallium/auxiliary/util/u_bitcast.h"
-#include "../../gallium/auxiliary/util/u_memory.h"
-#include "../../gallium/auxiliary/util/half_float.h"
-#include "../../gallium/auxiliary/util/hash_table.h"
+#include "../../../gallium/auxiliary/util/macros.h"
+#include "../../../gallium/auxiliary/util/set.h"
+#include "../../../gallium/auxiliary/util/ralloc.h"
+#include "../../../gallium/auxiliary/util/u_bitcast.h"
+#include "../../../gallium/auxiliary/util/u_memory.h"
+#include "../../../gallium/auxiliary/util/half_float.h"
+#include "../../../gallium/auxiliary/util/hash_table.h"
 #define XXH_INLINE_ALL
-#include "../../gallium/auxiliary/util/xxhash.h"
+#include "../../../gallium/auxiliary/util/xxhash.h"
 #include "vk_util.h"
 
 #include <stdbool.h>

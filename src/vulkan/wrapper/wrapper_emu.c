@@ -1139,6 +1139,13 @@ stage_replace(struct stage_code *s, uint32_t *words, size_t size)
    s->changed = true;
 }
 
+/* NIR rewrite helper is defined below the pipeline rewrite code. */
+static bool
+nir_stage(struct wrapper_device *device, struct stage_code *sc,
+          const VkPipelineShaderStageCreateInfo *stage,
+          const struct wrapper_emu_shader *app,
+          const struct wnir_patch *patch);
+
 /*
  * The distances can't be reproduced for this pipeline: the vertex shader keeps
  * running, the distances go to a private variable and are ignored. The point

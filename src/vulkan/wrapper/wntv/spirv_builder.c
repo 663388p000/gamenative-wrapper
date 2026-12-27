@@ -23,15 +23,15 @@
 
 #include "spirv_builder.h"
 
-#include "util/macros.h"
-#include "util/set.h"
-#include "util/ralloc.h"
-#include "util/u_bitcast.h"
-#include "util/u_memory.h"
-#include "util/half_float.h"
-#include "util/hash_table.h"
+#include "../../util/macros.h"
+#include "../../util/set.h"
+#include "../../util/ralloc.h"
+#include "../../util/u_bitcast.h"
+#include "../../util/u_memory.h"
+#include "../../util/half_float.h"
+#include "../../util/hash_table.h"
 #define XXH_INLINE_ALL
-#include "util/xxhash.h"
+#include "../../util/xxhash.h"
 #include "vk_util.h"
 
 #include <stdbool.h>

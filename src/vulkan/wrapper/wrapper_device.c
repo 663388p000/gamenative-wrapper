@@ -1874,6 +1874,9 @@ wrapper_CreateDevice(VkPhysicalDevice physicalDevice,
       return vk_error(physical_device, result);
    }
 
+   /* before the emulation layer: WRAPPER_NIR=all makes it keep every shader */
+   wnir_init(&device->wnir,
+             device->vk.enabled_features.shaderDemoteToHelperInvocation);
    result = wrapper_emu_init_device(device);
    if (result != VK_SUCCESS) {
       WRAPPER_LOG(error, "Failed to initialize feature emulation, res %d", result);
@@ -1881,7 +1884,6 @@ wrapper_CreateDevice(VkPhysicalDevice physicalDevice,
       return vk_error(physical_device, result);
    }
    device->emu_initialized = true;
-   device->nir_dump_dir = wrapper_nir_init();
 
    if (!wrapper_memory_init_device(device)) {
       WRAPPER_LOG(error, "Failed to create the device memory table");
@@ -4961,9 +4963,7 @@ wrapper_CreateShaderModule(VkDevice _device,
    static int wrapper_no_patch_OpConstComp = -1;
 
    /* the application's own SPIR-V, before any patch */
-   if (device->nir_dump_dir)
-      wrapper_nir_dump_module(device->nir_dump_dir, pCreateInfo->pCode,
-                              pCreateInfo->codeSize);
+   wnir_dump_module(&device->wnir, pCreateInfo->pCode, pCreateInfo->codeSize);
 
    /* Read once.  Shader modules are created on several threads at once; the
     * atomics keep the first reads from racing on the plain ints (every thread
@@ -5465,8 +5465,7 @@ wrapper_DestroyDevice(VkDevice _device, const VkAllocationCallbacks* pAllocator)
       _mesa_hash_table_u64_destroy(device->push_template_table);
       simple_mtx_destroy(&device->push_mutex);
    }
-   wrapper_nir_finish(device->nir_dump_dir);
-   device->nir_dump_dir = NULL;
+   wnir_finish(&device->wnir);
    if (device->emu_initialized) {
       wrapper_emu_finish_device(device);
       device->emu_initialized = false;

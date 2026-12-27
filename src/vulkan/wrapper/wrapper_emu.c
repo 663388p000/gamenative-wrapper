@@ -431,7 +431,7 @@ bool
 wrapper_emu_wants_shaders(const struct wrapper_device *device)
 {
    return device->emu.clip_distance || device->emu.cull_distance || device->emu.fill_mode ||
-          device->emu_xfb_gs;
+          device->emu_xfb_gs || device->wnir.mode == WNIR_ALL;
 }
 
 VkResult
@@ -558,7 +558,8 @@ wrapper_emu_add_shader(struct wrapper_device *device, VkShaderModule module,
     * Nothing else is worth keeping. */
    flags = wrapper_spv_scan(code, size_bytes);
    const bool keep_code = (flags & WSPV_SCAN_VERTEX) ||
-                          ((flags & WSPV_SCAN_FRAGMENT) && device->emu.clip_distance);
+                          ((flags & WSPV_SCAN_FRAGMENT) &&
+                           (device->emu.clip_distance || device->wnir.mode == WNIR_ALL));
    if (!keep_code && !((flags & WSPV_SCAN_FRAGMENT) && device->emu_gs))
       return;
 
@@ -1113,6 +1114,21 @@ struct stage_code {
 };
 
 static void
+stage_replace(struct stage_code *s, uint32_t *words, size_t size);
+
+/* back to the application's module (a half done NIR attempt) */
+static void
+stage_reset(struct stage_code *s, const struct wrapper_emu_shader *app)
+{
+   if (s->owned)
+      wrapper_spv_free(s->owned);
+   s->owned = NULL;
+   s->code = app->code;
+   s->size = app->size;
+   s->changed = false;
+}
+
+static void
 stage_replace(struct stage_code *s, uint32_t *words, size_t size)
 {
    if (s->owned)
@@ -1211,6 +1227,7 @@ rewrite_shaders(struct wrapper_device *device, struct wrapper_emu_rewrite *rw,
    bool extra_stage = false;
    uint32_t prim = 0;
    struct wrapper_face_state face = {0};
+   bool vs_nir = false, fs_nir = false;
    VkShaderModule face_gs[WRAPPER_CULL_SIGN_COUNT] = {0};
    uint32_t face_initial = 0;
    bool face_variants = false;
@@ -1410,8 +1427,18 @@ rewrite_shaders(struct wrapper_device *device, struct wrapper_emu_rewrite *rw,
             if (loc + vi.clip_count > budget) {
                EMU_LOG_ONCE("clip distance: no room for %u more varyings (%u used, %u available), "
                             "the clip planes are ignored", vi.clip_count, loc, budget);
-            } else if (!wrapper_spv_lower_clip_vs(vss->code, vss->size, vs_name, loc,
-                                                  &vcode, &vsize) ||
+            } else if (nir_stage(device, &vsc, &info->pStages[vs], vss,
+                                 &(struct wnir_patch){ .clip_vs = true, .location = loc }) &&
+                       nir_stage(device, &fsc, &info->pStages[fs], fss,
+                                 &(struct wnir_patch){ .clip_fs = true, .location = loc,
+                                                       .clip_count = vi.clip_count })) {
+               vs_nir = fs_nir = true;
+               vs_name = "main";
+               done = true;
+               c_clip++;
+            } else if (!(stage_reset(&vsc, vss), stage_reset(&fsc, fss),
+                         wrapper_spv_lower_clip_vs(vss->code, vss->size, vs_name, loc,
+                                                   &vcode, &vsize)) ||
                        !wrapper_spv_lower_clip_fs(fss->code, fss->size, info->pStages[fs].pName,
                                                   vi.clip_count, loc, &fcode, &fsize)) {
                EMU_LOG_ONCE("clip distance: shader pattern not supported, the clip planes are ignored");
@@ -1520,6 +1547,13 @@ rewrite_shaders(struct wrapper_device *device, struct wrapper_emu_rewrite *rw,
          if (loc + vecs > budget) {
             EMU_LOG_FIRST(8, "cull distance: no room for %u more varyings (%u used, %u available)",
                           vecs, loc, budget);
+         } else if (nir_stage(device, &vsc, &info->pStages[vs], vss,
+                              &(struct wnir_patch){ .cull_vs = true, .location = loc })) {
+            vs_nir = true;
+            vs_name = "main";
+            cull_handled = true;      /* the built-in is gone either way */
+            gp.cull_location = loc;
+            gp.cull_count = cur.cull_count;
          } else if (!wrapper_spv_export_cull_vs(vsc.code, vsc.size, vs_name, loc, &code, &size)) {
             EMU_LOG_FIRST(8, "cull distance: vertex shader pattern not supported");
          } else {
@@ -1533,7 +1567,7 @@ rewrite_shaders(struct wrapper_device *device, struct wrapper_emu_rewrite *rw,
 
          /* no cull varying: the cull distance goes (the wireframe geometry
           * shader below can not forward the builtin) */
-         if (gs_vs == &vsc) {
+         if (gs_vs == &vsc && gp.cull_location == WSPV_GS_NO_CULL) {
             cull_handled = stage_drop_distance(&vsc, vs_name, true);
             if (!cull_handled)
                goto gs_done;
@@ -1564,6 +1598,8 @@ rewrite_shaders(struct wrapper_device *device, struct wrapper_emu_rewrite *rw,
                vs_cull.owned = NULL;
                cull_handled = true;
                c_cull++;
+            } else if (gp.cull_location != WSPV_GS_NO_CULL) {
+               c_cull++;                        /* exported by the NIR path */
             }
             if (want_fill)
                c_fill++;
@@ -1648,6 +1684,10 @@ build:
             stages[n].module = vm;
          if ((int)i == fs && fm)
             stages[n].module = fm;
+         if (((int)i == vs && vm && vs_nir) || ((int)i == fs && fm && fs_nir)) {
+            stages[n].pName = "main";
+            stages[n].pSpecializationInfo = NULL;
+         }
          n++;
          if ((int)i == vs && gm) {
             memset(&stages[n], 0, sizeof(stages[n]));
@@ -1682,6 +1722,64 @@ out:
       wrapper_spv_free(gsc.owned);
 }
 
+/* The NIR path for one stage, starting from the application's own module.
+ * false: the caller patches the SPIR-V instead. */
+static bool
+nir_stage(struct wrapper_device *device, struct stage_code *sc,
+          const VkPipelineShaderStageCreateInfo *stage,
+          const struct wrapper_emu_shader *app, const struct wnir_patch *patch)
+{
+   uint32_t *code = NULL;
+   size_t size = 0;
+
+   if (device->wnir.mode == WNIR_OFF || !app || !app->code || sc->changed)
+      return false;
+   if (!wnir_transform(&device->wnir, app->code, app->size, stage->stage, stage->pName,
+                       stage->pSpecializationInfo, patch, &code, &size))
+      return false;
+   stage_replace(sc, code, size);
+   return true;
+}
+
+/* WRAPPER_NIR=all: every vertex and fragment module goes through NIR, patched
+ * or not (modules already replaced by a rewrite are not in the registry) */
+static void
+nir_all_stages(struct wrapper_device *device, struct wrapper_emu_rewrite *rw,
+               VkGraphicsPipelineCreateInfo *info)
+{
+   VkPipelineShaderStageCreateInfo *stages = NULL;
+
+   for (uint32_t i = 0; i < info->stageCount; i++) {
+      const VkPipelineShaderStageCreateInfo *st = &info->pStages[i];
+      struct stage_code sc = {0};
+      const struct wnir_patch none = {0};
+      VkShaderModule module = VK_NULL_HANDLE;
+
+      if (st->module == VK_NULL_HANDLE ||
+          (st->stage != VK_SHADER_STAGE_VERTEX_BIT &&
+           st->stage != VK_SHADER_STAGE_FRAGMENT_BIT))
+         continue;
+      const struct wrapper_emu_shader *app = shader_lookup(device, st->module);
+      if (!nir_stage(device, &sc, st, app, &none))
+         continue;
+      if (rw_make_module(device, rw, "nir", sc.code, sc.size, &module)) {
+         if (!stages) {
+            stages = rw_alloc(rw, info->stageCount * sizeof(*stages));
+            if (stages)
+               memcpy(stages, info->pStages, info->stageCount * sizeof(*stages));
+         }
+         if (stages) {
+            stages[i].module = module;
+            stages[i].pName = "main";
+            stages[i].pSpecializationInfo = NULL;
+         }
+      }
+      wrapper_spv_free(sc.owned);
+   }
+   if (stages)
+      info->pStages = stages;
+}
+
 /* Does this create info need anything from the emulation layer at all? */
 static bool
 info_needs_rewrite(const struct wrapper_device *device, const VkGraphicsPipelineCreateInfo *info)
@@ -1711,7 +1809,7 @@ wrapper_emu_rewrite_graphics(struct wrapper_device *device, uint32_t count,
 
    if (!emu->clip_distance && !emu->cull_distance && !emu->fill_mode &&
        !emu->multi_viewport && !(emu->depth_clamp && device->emu_depth_clip) &&
-       !device->emu_xfb_gs)
+       !device->emu_xfb_gs && device->wnir.mode != WNIR_ALL)
       return infos;
 
    for (uint32_t i = 0; i < count; i++) {
@@ -1727,6 +1825,8 @@ wrapper_emu_rewrite_graphics(struct wrapper_device *device, uint32_t count,
       const uint32_t fills = rw->n_fill;
 
       rewrite_shaders(device, rw, &info, mode, i);
+      if (device->wnir.mode == WNIR_ALL)
+         nir_all_stages(device, rw, &info);
       /* only the polygonMode geometry shader (not the XFB one) allows FILL */
       rewrite_rasterization(device, rw, &info, rw->n_fill > fills);
       if (emu->multi_viewport)

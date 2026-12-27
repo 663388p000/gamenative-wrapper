@@ -217,6 +217,30 @@
 #define WRAPPER_CONFIG_PIPELINE_REWRITE_RETRY 1
 
 /* ------------------------------------------------------------------------
+ * NIR path (wrapper_nir.c, written against Mesa 25.0)
+ *
+ * SPIR-V -> NIR -> patches -> SPIR-V 1.3 (wntv/) for vertex and fragment
+ * shaders. A shader it can not express stays with the SPIR-V patcher. Patches
+ * are applied during the pipeline rewrite, so WRAPPER_CONFIG_PIPELINE_REWRITE
+ * has to be 1.
+ *
+ * Unlike most switches here these two are only the defaults: the environment
+ * overrides them at run time (names in the registry below).
+ * ---------------------------------------------------------------------- */
+
+/* 0: off.
+ * 1: shaders that need a clip / cull distance patch go through NIR.
+ * 2: every vertex and fragment shader goes through NIR (test mode, to find
+ *    what the translation itself breaks).
+ * WRAPPER_NIR=0 | 1 | 2 | all overrides it. */
+#define WRAPPER_CONFIG_NIR_MODE 2
+
+/* Where to write SPIR-V in, NIR and SPIR-V out, "" = no dumps. The directory
+ * must be writable by the application. A non-empty WRAPPER_NIR_DUMP overrides
+ * it. */
+#define WRAPPER_CONFIG_NIR_DUMP_DIR ""
+
+/* ------------------------------------------------------------------------
  * textureCompressionBC
  *
  * Plain compile-time switch: edit the number, rebuild.
@@ -427,6 +451,8 @@
 #define WRAPPER_ENV_LAYER_PATH "WRAPPER_LAYER_PATH"
 #define WRAPPER_ENV_LOG_FILE "WRAPPER_LOG_FILE"
 #define WRAPPER_ENV_LOG_LEVEL "WRAPPER_LOG_LEVEL"
+#define WRAPPER_ENV_NIR "WRAPPER_NIR"
+#define WRAPPER_ENV_NIR_DUMP "WRAPPER_NIR_DUMP"
 #define WRAPPER_ENV_NO_PATCH_OPCONSTCOMP "WRAPPER_NO_PATCH_OPCONSTCOMP"
 #define WRAPPER_ENV_NO_REMOVE_CLIP_DISTANCE "WRAPPER_NO_REMOVE_CLIP_DISTANCE"
 #define WRAPPER_ENV_SAFE_CREATE_DEVICE "WRAPPER_SAFE_CREATE_DEVICE"

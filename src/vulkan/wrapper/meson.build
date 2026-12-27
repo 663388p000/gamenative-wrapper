@@ -72,6 +72,8 @@ wrapper_files = files(
   'wrapper_multidraw.c',
   'wrapper_spirv_emu.cpp',
   'wrapper_nir.c',
+  'wntv/nir_to_spirv.c',
+  'wntv/spirv_builder.c',
   'wrapper_instance.c',
   'graphicsenv_hook.cpp',
   'spirv_patcher.cpp',
@@ -92,8 +94,10 @@ libvulkan_wrapper = shared_library(
   'vulkan_wrapper',
   [wrapper_entrypoints, wrapper_trampolines, wrapper_features, wrapper_files],
   include_directories: [
+    include_directories('wntv'),          # before anything of zink's
     inc_include,
     inc_src,
+    include_directories('../../gallium/include'),  # pipe/p_state.h for wntv
   ],
   dependencies: [wrapper_deps, vulkan_wsi_deps],
   gnu_symbol_visibility: 'hidden',

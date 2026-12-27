@@ -1,6 +1,7 @@
 #ifndef __WRAPPER_PRIVATE_H
 #define __WRAPPER_PRIVATE_H
 
+#include "wrapper_nir.h"
 #include "vulkan/runtime/vk_instance.h"
 #include "vulkan/runtime/vk_physical_device.h"
 #include "vulkan/runtime/vk_device.h"
@@ -302,8 +303,8 @@ struct wrapper_device {
    bool emu_gs_point_size;
    /* transform feedback with triangle strips / fans through a geometry shader */
    bool emu_xfb_gs;
-   /* NIR front end (wrapper_nir.c): dump directory, NULL when off */
-   const char *nir_dump_dir;
+   /* NIR path (wrapper_nir.c): SPIR-V -> NIR -> patches -> SPIR-V */
+   struct wnir_device wnir;
    struct hash_table_u64 *face_table;    /* app pipeline -> struct wrapper_face_set */
    struct list_head face_list;
    uint32_t face_set_count;              /* atomic: lets Cmd* skip the lookup    */

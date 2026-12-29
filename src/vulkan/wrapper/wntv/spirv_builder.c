@@ -26,8 +26,8 @@
 #include "util/macros.h"
 #include "util/set.h"
 #include "util/ralloc.h"
-#include "util/u_bitcast.h"
-#include "util/u_memory.h"
+#include "u_bitcast.h"
+#include "u_memory.h"
 #include "util/half_float.h"
 #include "util/hash_table.h"
 #define XXH_INLINE_ALL

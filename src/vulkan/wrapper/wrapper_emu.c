@@ -87,6 +87,19 @@
 #include <stdlib.h>
 #include <string.h>
 
+/* NIR shader transformation forward declarations. */
+struct wrapper_device;
+struct stage_code;
+struct wrapper_emu_shader;
+struct wnir_patch;
+
+static bool
+nir_stage(struct wrapper_device *device, struct stage_code *sc,
+          const VkPipelineShaderStageCreateInfo *stage,
+          const struct wrapper_emu_shader *app,
+          const struct wnir_patch *patch);
+
+
 #if WRAPPER_CONFIG_MULTIVIEWPORT_ADVERTISED_MAX < 16
 #error "WRAPPER_CONFIG_MULTIVIEWPORT_ADVERTISED_MAX must be at least 16 (the Vulkan minimum when multiViewport is supported)"
 #endif
@@ -1722,11 +1735,6 @@ rewrite_shaders(struct wrapper_device *device, struct wrapper_emu_rewrite *rw,
             if (loc + vi.clip_count > budget) {
                EMU_LOG_ONCE("clip distance: no room for %u more varyings (%u used, %u available), "
                             "the clip planes are ignored", vi.clip_count, loc, budget);
-static bool
-nir_stage(struct wrapper_device *device, struct stage_code *sc,
-          const VkPipelineShaderStageCreateInfo *stage,
-          const struct wrapper_emu_shader *app,
-          const struct wnir_patch *patch);
 
             } else if (nir_stage(device, &vsc, &info->pStages[vs], vss,
                                  &(struct wnir_patch){ .clip_vs = true, .location = loc }) &&

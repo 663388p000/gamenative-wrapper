@@ -1722,6 +1722,12 @@ rewrite_shaders(struct wrapper_device *device, struct wrapper_emu_rewrite *rw,
             if (loc + vi.clip_count > budget) {
                EMU_LOG_ONCE("clip distance: no room for %u more varyings (%u used, %u available), "
                             "the clip planes are ignored", vi.clip_count, loc, budget);
+static bool
+nir_stage(struct wrapper_device *device, struct stage_code *sc,
+          const VkPipelineShaderStageCreateInfo *stage,
+          const struct wrapper_emu_shader *app,
+          const struct wnir_patch *patch);
+
             } else if (nir_stage(device, &vsc, &info->pStages[vs], vss,
                                  &(struct wnir_patch){ .clip_vs = true, .location = loc }) &&
                        nir_stage(device, &fsc, &info->pStages[fs], fss,

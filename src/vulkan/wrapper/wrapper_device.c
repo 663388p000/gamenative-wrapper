@@ -1980,11 +1980,10 @@ if (pdf2 && pdf2->features.f) { \
     * wrapper_enable_native_gs); device->emu_gs is only set while one of them is
     * active on this device and the driver has the feature. */
    if (device->emu_gs) {
-      WRAPPER_LOG(info, "Enabling the native geometryShader feature%s for the %s%s%s emulation",
+      WRAPPER_LOG(info, "Enabling the native geometryShader feature%s for the %s%s emulation",
                   device->emu_gs_point_size ? " (and shaderTessellationAndGeometryPointSize)" : "",
                   device->emu.fill_mode ? "fillModeNonSolid " : "",
-                  device->emu.cull_distance ? "shaderCullDistance " : "",
-                  device->emu_xfb_gs ? "transformFeedback strip order" : "");
+                  device->emu.cull_distance ? "shaderCullDistance" : "");
       wrapper_enable_native_gs(&wrapper_create_info, &gs_features, device->emu_gs_point_size);
    }
 
@@ -3021,6 +3020,12 @@ wrapper_CmdBindIndexBuffer2KHR(VkCommandBuffer commandBuffer, VkBuffer buffer,
    VK_FROM_HANDLE(wrapper_command_buffer, wcb, commandBuffer);
    struct wrapper_device *device = wcb->device;
 
+   wcb->ib_valid = buffer != VK_NULL_HANDLE;
+   wcb->ib_buffer = buffer;
+   wcb->ib_offset = offset;
+   wcb->ib_size = size;
+   wcb->ib_type = indexType;
+
    if (device->dispatch_table.CmdBindIndexBuffer2)
       device->dispatch_table.CmdBindIndexBuffer2(wcb->dispatch_handle, buffer, offset, size, indexType);
    else if (device->dispatch_table.CmdBindIndexBuffer2KHR)
@@ -3573,6 +3578,7 @@ wrapper_BeginCommandBuffer(VkCommandBuffer commandBuffer,
    wcb->emu_cull = VK_CULL_MODE_NONE;
    wcb->emu_front = VK_FRONT_FACE_COUNTER_CLOCKWISE;
    wcb->emu_flip_y = false;
+   wcb->xfb_strip = wcb->xfb_active = wcb->ib_valid = false;
    VkResult begin_result =
       wcb->device->dispatch_table.BeginCommandBuffer(wcb->dispatch_handle,
                                                      pBeginInfo);
@@ -4189,8 +4195,11 @@ wrapper_CreateGraphicsPipelines(VkDevice _device, VkPipelineCache pipelineCache,
 #endif
 #if WRAPPER_CONFIG_PIPELINE_REWRITE
    if (result >= 0 && rewritten)
+   {
       wrapper_emu_create_face_variants(device, &rewrite, pipelineCache, native_infos,
                                        pAllocator, pPipelines);
+      wrapper_emu_register_xfb_strips(device, &rewrite, pPipelines);
+   }
    wrapper_emu_rewrite_free(device, &rewrite);       /* safe when nothing was rewritten */
 #endif
 
@@ -4254,6 +4263,8 @@ wrapper_CmdDraw(VkCommandBuffer commandBuffer, uint32_t vertexCount,
                 uint32_t firstInstance)
 {
    VK_FROM_HANDLE(wrapper_command_buffer, wcb, commandBuffer);
+   if (wrapper_emu_draw_strip(wcb, vertexCount, instanceCount, firstVertex, firstInstance))
+      return;
    wcb->device->dispatch_table.CmdDraw(wcb->dispatch_handle, vertexCount,
                                        instanceCount, firstVertex, firstInstance);
 }
@@ -5418,6 +5429,7 @@ wrapper_DestroyDevice(VkDevice _device, const VkAllocationCallbacks* pAllocator)
       /* Objects the wrapper made for itself must be released while the driver
        * device is still alive (VUID-vkDestroyDevice-device-05137). */
       wrapper_destroy_null_resources(device);
+      wrapper_emu_destroy_xfb_buffers(device);
 
       /* Optional BCn -> ASTC compute transcoder state (members declared in
        * wrapper_private.h).  Nothing in this source tree creates it, but a build

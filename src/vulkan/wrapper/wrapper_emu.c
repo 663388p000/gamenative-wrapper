@@ -431,7 +431,7 @@ bool
 wrapper_emu_wants_shaders(const struct wrapper_device *device)
 {
    return device->emu.clip_distance || device->emu.cull_distance || device->emu.fill_mode ||
-          device->emu_xfb_gs || device->wnir.mode == WNIR_ALL;
+          device->emu_xfb_strip || device->wnir.mode == WNIR_ALL;
 }
 
 VkResult
@@ -461,17 +461,15 @@ wrapper_emu_init_device(struct wrapper_device *device)
     * enabled (wrapper_device.c, wrapper_enable_native_gs()). Keying this on
     * what the application enabled switched both emulations off for every
     * application that only asks for fillModeNonSolid / shaderCullDistance. */
-   /* The Mali driver captures the odd triangles of a strip in the GL vertex
-    * order, not the Vulkan one: a geometry shader takes over the capture of
-    * strips and fans (WRAPPER_XFB_STRIP_GS=0 turns it off). */
-   const char *xfb_env = getenv("WRAPPER_XFB_STRIP_GS");
-   device->emu_xfb_gs = device->physical->is_mali &&
-                        device->physical->base_supported_features.geometryShader &&
-                        device->vk.enabled_features.transformFeedback &&
-                        (!xfb_env || atoi(xfb_env));
+   /* The Mali driver captures the odd triangles of a strip in the wrong vertex
+    * order, also through a geometry shader: such draws become indexed list
+    * draws (WRAPPER_XFB_STRIP_FIX=0 turns it off). */
+   const char *xfb_env = getenv("WRAPPER_XFB_STRIP_FIX");
+   device->emu_xfb_strip = device->physical->is_mali &&
+                           device->vk.enabled_features.transformFeedback &&
+                           (!xfb_env || atoi(xfb_env));
    device->emu_gs = device->physical->base_supported_features.geometryShader &&
-                    (device->emu.cull_distance || device->emu.fill_mode ||
-                     device->emu_xfb_gs);
+                    (device->emu.cull_distance || device->emu.fill_mode);
    device->emu_gs_point_size =
       device->emu_gs &&
       device->physical->base_supported_features.shaderTessellationAndGeometryPointSize;
@@ -485,6 +483,14 @@ wrapper_emu_init_device(struct wrapper_device *device)
          simple_mtx_destroy(&device->shader_mutex);
          return VK_ERROR_OUT_OF_HOST_MEMORY;
       }
+   }
+
+   if (device->emu_xfb_strip) {
+      list_inithead(&device->xfb_list);
+      list_inithead(&device->xfb_indices);
+      device->xfb_table = _mesa_hash_table_u64_create(NULL);
+      if (!device->xfb_table)
+         device->emu_xfb_strip = false;
    }
 
    if (wrapper_emu_wants_shaders(device)) {
@@ -507,6 +513,21 @@ shader_free(struct wrapper_emu_shader *s)
    free(s->code);
    free(s);
 }
+
+/* transform feedback strips (see that section) */
+struct wrapper_xfb_strip {
+   struct list_head link;
+   VkPipeline pipeline;
+   VkPrimitiveTopology topology;               /* the application's */
+};
+
+struct wrapper_xfb_indices {
+   struct list_head link;
+   VkBuffer buffer;
+   VkDeviceMemory memory;
+   uint32_t prims;
+   bool adjacency;
+};
 
 /* app pipeline -> its face-culling variants (see the polygonMode section) */
 struct wrapper_face_set {
@@ -537,6 +558,14 @@ wrapper_emu_finish_device(struct wrapper_device *device)
       }
       _mesa_hash_table_u64_destroy(device->face_table);
       device->face_table = NULL;
+   }
+   if (device->xfb_table) {
+      list_for_each_entry_safe(struct wrapper_xfb_strip, x, &device->xfb_list, link) {
+         list_del(&x->link);
+         free(x);
+      }
+      _mesa_hash_table_u64_destroy(device->xfb_table);
+      device->xfb_table = NULL;
    }
    simple_mtx_destroy(&device->shader_mutex);
 }
@@ -748,6 +777,10 @@ wrapper_emu_fixup_module(const struct wrapper_device *device, uint32_t **words, 
    }
 }
 
+static void *rw_alloc(struct wrapper_emu_rewrite *rw, size_t size);
+static struct wrapper_xfb_strip *find_xfb_strip(struct wrapper_device *device,
+                                                VkPipeline pipeline);
+
 /* ------------------------------------------ face culling of polygonMode GS */
 
 /* A wireframe / point geometry shader culls faces itself, and which faces are
@@ -827,6 +860,17 @@ wrapper_CmdBindPipeline(VkCommandBuffer commandBuffer, VkPipelineBindPoint pipel
 
    if (pipelineBindPoint == VK_PIPELINE_BIND_POINT_GRAPHICS) {
       wcb->emu_pipeline = VK_NULL_HANDLE;
+      wcb->xfb_strip = false;
+
+      const struct wrapper_xfb_strip *x = find_xfb_strip(device, pipeline);
+      if (x) {
+         device->dispatch_table.CmdBindPipeline(wcb->dispatch_handle, pipelineBindPoint,
+                                                pipeline);
+         device->dispatch_table.CmdSetPrimitiveTopology(wcb->dispatch_handle, x->topology);
+         wcb->xfb_strip = true;
+         wcb->xfb_topology = x->topology;
+         return;
+      }
       if (device->face_table &&
           __atomic_load_n(&device->face_set_count, __ATOMIC_RELAXED)) {
          struct wrapper_face_set *set;
@@ -843,6 +887,281 @@ wrapper_CmdBindPipeline(VkCommandBuffer commandBuffer, VkPipelineBindPoint pipel
       }
    }
    device->dispatch_table.CmdBindPipeline(wcb->dispatch_handle, pipelineBindPoint, pipeline);
+}
+
+/* ------------------------------------- transform feedback of triangle strips */
+
+/* The Mali driver captures the odd triangles of a strip in the wrong vertex
+ * order (a geometry shader did not change it either). While transform feedback
+ * is active, a draw of such a pipeline becomes an indexed triangle-list draw
+ * with the Vulkan order: the pipeline has a dynamic topology, the draw sets
+ * TRIANGLE_LIST, binds an index buffer of the strip's triangles and puts the
+ * application's state back. Rasterization is unchanged (same triangles, same
+ * winding, same first vertex). */
+
+static bool
+add_dynamic_state(struct wrapper_emu_rewrite *rw, VkGraphicsPipelineCreateInfo *info,
+                  VkDynamicState state)
+{
+   const VkPipelineDynamicStateCreateInfo *old = info->pDynamicState;
+   const uint32_t n = old ? old->dynamicStateCount : 0;
+   VkPipelineDynamicStateCreateInfo *ds = rw_alloc(rw, sizeof(*ds));
+   VkDynamicState *states = rw_alloc(rw, (n + 1) * sizeof(*states));
+
+   if (!ds || !states)
+      return false;
+   if (old)
+      *ds = *old;
+   else
+      *ds = (VkPipelineDynamicStateCreateInfo){
+         .sType = VK_STRUCTURE_TYPE_PIPELINE_DYNAMIC_STATE_CREATE_INFO };
+   if (n)
+      memcpy(states, old->pDynamicStates, n * sizeof(*states));
+   states[n] = state;
+   ds->dynamicStateCount = n + 1;
+   ds->pDynamicStates = states;
+   info->pDynamicState = ds;
+   return true;
+}
+
+static void
+request_strip(struct wrapper_emu_rewrite *rw, uint32_t index, VkPrimitiveTopology topology)
+{
+   if (rw->strip_count == rw->strip_cap) {
+      const uint32_t cap = rw->strip_cap ? rw->strip_cap * 2 : 4;
+      struct wrapper_strip_request *p = realloc(rw->strips, cap * sizeof(*p));
+      if (!p)
+         return;
+      rw->strips = p;
+      rw->strip_cap = cap;
+   }
+   rw->strips[rw->strip_count].index = index;
+   rw->strips[rw->strip_count].topology = topology;
+   rw->strip_count++;
+}
+
+void
+wrapper_emu_destroy_xfb_buffers(struct wrapper_device *device)
+{
+   const struct vk_device_dispatch_table *dt = &device->dispatch_table;
+
+   if (!device->xfb_table)
+      return;
+   list_for_each_entry_safe(struct wrapper_xfb_indices, b, &device->xfb_indices, link) {
+      list_del(&b->link);
+      dt->DestroyBuffer(device->dispatch_handle, b->buffer, NULL);
+      dt->FreeMemory(device->dispatch_handle, b->memory, NULL);
+      free(b);
+   }
+}
+
+void
+wrapper_emu_register_xfb_strips(struct wrapper_device *device, struct wrapper_emu_rewrite *rw,
+                                const VkPipeline *pipelines)
+{
+   for (uint32_t i = 0; i < rw->strip_count; i++) {
+      const VkPipeline pipeline = pipelines[rw->strips[i].index];
+      struct wrapper_xfb_strip *x;
+
+      if (pipeline == VK_NULL_HANDLE || !device->xfb_table)
+         continue;
+      x = calloc(1, sizeof(*x));
+      if (!x)
+         continue;
+      x->pipeline = pipeline;
+      x->topology = rw->strips[i].topology;
+      simple_mtx_lock(&device->shader_mutex);
+      _mesa_hash_table_u64_insert(device->xfb_table, (uint64_t)pipeline, x);
+      list_add(&x->link, &device->xfb_list);
+      simple_mtx_unlock(&device->shader_mutex);
+      __atomic_fetch_add(&device->xfb_strip_count, 1, __ATOMIC_RELAXED);
+   }
+}
+
+static struct wrapper_xfb_strip *
+find_xfb_strip(struct wrapper_device *device, VkPipeline pipeline)
+{
+   struct wrapper_xfb_strip *x;
+
+   if (!device->xfb_table ||
+       !__atomic_load_n(&device->xfb_strip_count, __ATOMIC_RELAXED))
+      return NULL;
+   simple_mtx_lock(&device->shader_mutex);
+   x = _mesa_hash_table_u64_search(device->xfb_table, (uint64_t)pipeline);
+   simple_mtx_unlock(&device->shader_mutex);
+   return x;
+}
+
+/* indices of strip triangle i in the Vulkan order (first vertex provoking) */
+static void
+fill_strip_indices(uint32_t *out, uint32_t prims, bool adjacency)
+{
+   for (uint32_t i = 0; i < prims; i++) {
+      const uint32_t odd = i & 1;
+      if (adjacency) {
+         out[3 * i + 0] = 2 * i;
+         out[3 * i + 1] = 2 * i + (odd ? 4 : 2);
+         out[3 * i + 2] = 2 * i + (odd ? 2 : 4);
+      } else {
+         out[3 * i + 0] = i;
+         out[3 * i + 1] = i + 1 + odd;
+         out[3 * i + 2] = i + 2 - odd;
+      }
+   }
+}
+
+/* A buffer with at least `prims` triangles; the pattern is the same for every
+ * draw, so buffers are shared and only freed with the device. */
+static VkBuffer
+strip_index_buffer(struct wrapper_device *device, uint32_t prims, bool adjacency)
+{
+   const struct vk_device_dispatch_table *dt = &device->dispatch_table;
+   const VkPhysicalDeviceMemoryProperties *mp = &device->physical->memory_properties;
+   struct wrapper_xfb_indices *b = NULL;
+   VkBuffer result = VK_NULL_HANDLE;
+   uint32_t cap = 4096, type = UINT32_MAX;
+
+   if (prims > (1u << 22))
+      return VK_NULL_HANDLE;
+   while (cap < prims)
+      cap *= 2;
+
+   simple_mtx_lock(&device->shader_mutex);
+   list_for_each_entry(struct wrapper_xfb_indices, it, &device->xfb_indices, link) {
+      if (it->adjacency == adjacency && it->prims >= prims) {
+         result = it->buffer;
+         goto unlock;
+      }
+   }
+
+   b = calloc(1, sizeof(*b));
+   if (!b)
+      goto unlock;
+   const VkBufferCreateInfo bci = {
+      .sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO,
+      .size = (VkDeviceSize)cap * 3 * sizeof(uint32_t),
+      .usage = VK_BUFFER_USAGE_INDEX_BUFFER_BIT,
+   };
+   if (dt->CreateBuffer(device->dispatch_handle, &bci, NULL, &b->buffer) != VK_SUCCESS)
+      goto unlock;
+   VkMemoryRequirements mr;
+   dt->GetBufferMemoryRequirements(device->dispatch_handle, b->buffer, &mr);
+   for (uint32_t i = 0; i < mp->memoryTypeCount; i++) {
+      const VkMemoryPropertyFlags want =
+         VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT;
+      if ((mr.memoryTypeBits & (1u << i)) &&
+          (mp->memoryTypes[i].propertyFlags & want) == want) {
+         type = i;
+         break;
+      }
+   }
+   const VkMemoryAllocateInfo mai = {
+      .sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO,
+      .allocationSize = mr.size,
+      .memoryTypeIndex = type,
+   };
+   void *map = NULL;
+   if (type == UINT32_MAX ||
+       dt->AllocateMemory(device->dispatch_handle, &mai, NULL, &b->memory) != VK_SUCCESS) {
+      dt->DestroyBuffer(device->dispatch_handle, b->buffer, NULL);
+      goto unlock;
+   }
+   if (dt->BindBufferMemory(device->dispatch_handle, b->buffer, b->memory, 0) != VK_SUCCESS ||
+       dt->MapMemory(device->dispatch_handle, b->memory, 0, VK_WHOLE_SIZE, 0, &map) !=
+       VK_SUCCESS) {
+      dt->DestroyBuffer(device->dispatch_handle, b->buffer, NULL);
+      dt->FreeMemory(device->dispatch_handle, b->memory, NULL);
+      goto unlock;
+   }
+   fill_strip_indices(map, cap, adjacency);
+   dt->UnmapMemory(device->dispatch_handle, b->memory);
+   b->prims = cap;
+   b->adjacency = adjacency;
+   list_add(&b->link, &device->xfb_indices);
+   result = b->buffer;
+   b = NULL;
+
+unlock:
+   simple_mtx_unlock(&device->shader_mutex);
+   free(b);
+   return result;
+}
+
+bool
+wrapper_emu_draw_strip(struct wrapper_command_buffer *wcb, uint32_t vertexCount,
+                       uint32_t instanceCount, uint32_t firstVertex,
+                       uint32_t firstInstance)
+{
+   struct wrapper_device *device = wcb->device;
+   const struct vk_device_dispatch_table *dt = &device->dispatch_table;
+
+   if (!wcb->xfb_strip || !wcb->xfb_active)
+      return false;
+
+   const bool adj = wcb->xfb_topology == VK_PRIMITIVE_TOPOLOGY_TRIANGLE_STRIP_WITH_ADJACENCY;
+   const uint32_t prims = adj ? (vertexCount >= 6 ? (vertexCount - 4) / 2 : 0)
+                              : (vertexCount >= 3 ? vertexCount - 2 : 0);
+   if (!prims)
+      return false;                  /* draws nothing either way */
+
+   const VkBuffer ib = strip_index_buffer(device, prims, adj);
+   if (ib == VK_NULL_HANDLE)
+      return false;
+
+   dt->CmdSetPrimitiveTopology(wcb->dispatch_handle, VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST);
+   dt->CmdBindIndexBuffer(wcb->dispatch_handle, ib, 0, VK_INDEX_TYPE_UINT32);
+   dt->CmdDrawIndexed(wcb->dispatch_handle, prims * 3, instanceCount, 0,
+                      (int32_t)firstVertex, firstInstance);
+   dt->CmdSetPrimitiveTopology(wcb->dispatch_handle, wcb->xfb_topology);
+   if (wcb->ib_valid) {
+      if (wcb->ib_size != VK_WHOLE_SIZE && dt->CmdBindIndexBuffer2KHR)
+         dt->CmdBindIndexBuffer2KHR(wcb->dispatch_handle, wcb->ib_buffer, wcb->ib_offset,
+                                    wcb->ib_size, wcb->ib_type);
+      else
+         dt->CmdBindIndexBuffer(wcb->dispatch_handle, wcb->ib_buffer, wcb->ib_offset,
+                                wcb->ib_type);
+   }
+   return true;
+}
+
+VKAPI_ATTR void VKAPI_CALL
+wrapper_CmdBeginTransformFeedbackEXT(VkCommandBuffer commandBuffer, uint32_t firstCounterBuffer,
+                                     uint32_t counterBufferCount,
+                                     const VkBuffer *pCounterBuffers,
+                                     const VkDeviceSize *pCounterBufferOffsets)
+{
+   VK_FROM_HANDLE(wrapper_command_buffer, wcb, commandBuffer);
+   wcb->xfb_active = true;
+   wcb->device->dispatch_table.CmdBeginTransformFeedbackEXT(
+      wcb->dispatch_handle, firstCounterBuffer, counterBufferCount, pCounterBuffers,
+      pCounterBufferOffsets);
+}
+
+VKAPI_ATTR void VKAPI_CALL
+wrapper_CmdEndTransformFeedbackEXT(VkCommandBuffer commandBuffer, uint32_t firstCounterBuffer,
+                                   uint32_t counterBufferCount,
+                                   const VkBuffer *pCounterBuffers,
+                                   const VkDeviceSize *pCounterBufferOffsets)
+{
+   VK_FROM_HANDLE(wrapper_command_buffer, wcb, commandBuffer);
+   wcb->xfb_active = false;
+   wcb->device->dispatch_table.CmdEndTransformFeedbackEXT(
+      wcb->dispatch_handle, firstCounterBuffer, counterBufferCount, pCounterBuffers,
+      pCounterBufferOffsets);
+}
+
+VKAPI_ATTR void VKAPI_CALL
+wrapper_CmdBindIndexBuffer(VkCommandBuffer commandBuffer, VkBuffer buffer,
+                           VkDeviceSize offset, VkIndexType indexType)
+{
+   VK_FROM_HANDLE(wrapper_command_buffer, wcb, commandBuffer);
+   wcb->ib_valid = buffer != VK_NULL_HANDLE;
+   wcb->ib_buffer = buffer;
+   wcb->ib_offset = offset;
+   wcb->ib_size = VK_WHOLE_SIZE;
+   wcb->ib_type = indexType;
+   wcb->device->dispatch_table.CmdBindIndexBuffer(wcb->dispatch_handle, buffer, offset,
+                                                  indexType);
 }
 
 static void
@@ -933,6 +1252,16 @@ wrapper_emu_destroy_face_variants(struct wrapper_device *device, VkPipeline pipe
                                   const VkAllocationCallbacks *alloc)
 {
    struct wrapper_face_set *set;
+   struct wrapper_xfb_strip *x = find_xfb_strip(device, pipeline);
+
+   if (x) {
+      simple_mtx_lock(&device->shader_mutex);
+      _mesa_hash_table_u64_remove(device->xfb_table, (uint64_t)pipeline);
+      list_del(&x->link);
+      simple_mtx_unlock(&device->shader_mutex);
+      free(x);
+      __atomic_fetch_sub(&device->xfb_strip_count, 1, __ATOMIC_RELAXED);
+   }
 
    if (!device->face_table || pipeline == VK_NULL_HANDLE ||
        !__atomic_load_n(&device->face_set_count, __ATOMIC_RELAXED))
@@ -1139,13 +1468,6 @@ stage_replace(struct stage_code *s, uint32_t *words, size_t size)
    s->changed = true;
 }
 
-/* NIR rewrite helper is defined below the pipeline rewrite code. */
-static bool
-nir_stage(struct wrapper_device *device, struct stage_code *sc,
-          const VkPipelineShaderStageCreateInfo *stage,
-          const struct wrapper_emu_shader *app,
-          const struct wnir_patch *patch);
-
 /*
  * The distances can't be reproduced for this pipeline: the vertex shader keeps
  * running, the distances go to a private variable and are ignored. The point
@@ -1308,18 +1630,18 @@ rewrite_shaders(struct wrapper_device *device, struct wrapper_emu_rewrite *rw,
                           (app_polygon_mode == VK_POLYGON_MODE_LINE ||
                            app_polygon_mode == VK_POLYGON_MODE_POINT) &&
                           !has_dynamic_state(info, VK_DYNAMIC_STATE_POLYGON_MODE_EXT);
-   /* strips and fans captured by transform feedback: the geometry shader takes
-    * the capture over. A dynamic topology can turn a list into a strip. */
-   bool xfb_adjacency = false;
-   bool want_xfb_gs = false;
-   if (xfb && device->emu_xfb_gs && prim == 3 && info->pInputAssemblyState) {
-      const VkPrimitiveTopology t = info->pInputAssemblyState->topology;
-      xfb_adjacency = t == VK_PRIMITIVE_TOPOLOGY_TRIANGLE_STRIP_WITH_ADJACENCY;
-      want_xfb_gs = xfb_adjacency || t == VK_PRIMITIVE_TOPOLOGY_TRIANGLE_STRIP ||
-                    t == VK_PRIMITIVE_TOPOLOGY_TRIANGLE_FAN ||
-                    has_dynamic_state(info, VK_DYNAMIC_STATE_PRIMITIVE_TOPOLOGY);
+   /* triangle strips captured by transform feedback: see emu_xfb_strip. A
+    * pipeline with a dynamic topology is left to the driver. */
+   VkPrimitiveTopology strip_topology = VK_PRIMITIVE_TOPOLOGY_POINT_LIST;
+   bool want_strip = false;
+   if (xfb && device->emu_xfb_strip && info->pInputAssemblyState &&
+       device->dispatch_table.CmdSetPrimitiveTopology &&
+       !has_dynamic_state(info, VK_DYNAMIC_STATE_PRIMITIVE_TOPOLOGY)) {
+      strip_topology = info->pInputAssemblyState->topology;
+      want_strip = strip_topology == VK_PRIMITIVE_TOPOLOGY_TRIANGLE_STRIP ||
+                   strip_topology == VK_PRIMITIVE_TOPOLOGY_TRIANGLE_STRIP_WITH_ADJACENCY;
    }
-   if (!has_clip && !has_cull && !want_fill && !want_xfb_gs)
+   if (!has_clip && !has_cull && !want_fill && !want_strip)
       return;
 
    vsc.code = vss->code;
@@ -1368,43 +1690,9 @@ rewrite_shaders(struct wrapper_device *device, struct wrapper_emu_rewrite *rw,
          c_cull_drop++;       /* captured, but no primitive is culled */
       }
 
-      if (want_xfb_gs) {
-         bool fs_pid = false;
-         if (fs >= 0) {
-            struct wrapper_emu_shader *fsr = shader_lookup(device, info->pStages[fs].module);
-            fs_pid = !fsr || (fsr->scan_flags & WSPV_SCAN_PRIMITIVE_ID) != 0;
-         }
-         struct wrapper_spv_gs_params gp = {
-            .in_prim = 3,
-            .out_mode = WSPV_GS_PASS,
-            .cull_location = WSPV_GS_NO_CULL,
-            .xfb = true,
-            .adjacency = xfb_adjacency,
-            .forward_primitive_id = fs_pid,
-            .shader_int16 = device->vk.enabled_features.shaderInt16,
-            .shader_int64 = device->vk.enabled_features.shaderInt64,
-            .shader_float16 = device->vk.enabled_features.shaderFloat16,
-            .shader_float64 = device->vk.enabled_features.shaderFloat64,
-            .storage_input_output16 = device->vk.enabled_features.storageInputOutput16,
-            .forward_point_size = device->emu_gs_point_size,
-         };
-         uint32_t *gcode = NULL, *stripped = NULL;
-         size_t gsize = 0, ssize = 0;
-
-         if (wrapper_spv_make_gs(vsc.code, vsc.size, vs_name, &gp, &gcode, &gsize) &&
-             wrapper_spv_strip_xfb_vs(vsc.code, vsc.size, vs_name, &stripped, &ssize)) {
-            stage_replace(&vsc, stripped, ssize);
-            gsc.code = gsc.owned = gcode;
-            gsc.size = gsize;
-            gsc.changed = true;
-            EMU_LOG_FIRST(8, "transform feedback: capture moved to a geometry shader (%s)",
-                          xfb_adjacency ? "strip with adjacency" : "strip / fan order");
-         } else {
-            if (gcode)
-               wrapper_spv_free(gcode);
-            EMU_LOG_FIRST(8, "transform feedback: outputs can not be forwarded, the driver's "
-                             "capture order is used");
-         }
+      if (want_strip && add_dynamic_state(rw, info, VK_DYNAMIC_STATE_PRIMITIVE_TOPOLOGY)) {
+         request_strip(rw, index, strip_topology);
+         EMU_LOG_FIRST(8, "transform feedback: triangle strips drawn as indexed lists");
       }
       goto build;
    }
@@ -1816,7 +2104,7 @@ wrapper_emu_rewrite_graphics(struct wrapper_device *device, uint32_t count,
 
    if (!emu->clip_distance && !emu->cull_distance && !emu->fill_mode &&
        !emu->multi_viewport && !(emu->depth_clamp && device->emu_depth_clip) &&
-       !device->emu_xfb_gs && device->wnir.mode != WNIR_ALL)
+       !device->emu_xfb_strip && device->wnir.mode != WNIR_ALL)
       return infos;
 
    for (uint32_t i = 0; i < count; i++) {
@@ -1841,7 +2129,8 @@ wrapper_emu_rewrite_graphics(struct wrapper_device *device, uint32_t count,
 
       if (info.pRasterizationState == infos[i].pRasterizationState &&
           info.pViewportState == infos[i].pViewportState &&
-          info.pStages == infos[i].pStages && info.stageCount == infos[i].stageCount)
+          info.pStages == infos[i].pStages && info.stageCount == infos[i].stageCount &&
+          info.pDynamicState == infos[i].pDynamicState)
          continue;                       /* nothing to hand to the driver but the original */
 
       if (!rw->infos) {
@@ -1876,6 +2165,7 @@ wrapper_emu_rewrite_free(struct wrapper_device *device, struct wrapper_emu_rewri
    free(rw->blocks);
    free(rw->infos);
    free(rw->faces);
+   free(rw->strips);
    memset(rw, 0, sizeof(*rw));
 }
 

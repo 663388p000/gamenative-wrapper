@@ -301,8 +301,12 @@ struct wrapper_device {
    bool emu_depth_clip;
    bool emu_gs;
    bool emu_gs_point_size;
-   /* transform feedback with triangle strips / fans through a geometry shader */
-   bool emu_xfb_gs;
+   /* transform feedback of triangle strips: indexed list draws (see
+    * wrapper_emu.c), WRAPPER_XFB_STRIP_FIX=0 turns it off */
+   bool emu_xfb_strip;
+   struct hash_table_u64 *xfb_table;     /* pipeline -> struct wrapper_xfb_strip */
+   struct list_head xfb_list, xfb_indices;
+   uint32_t xfb_strip_count;             /* atomic */
    /* NIR path (wrapper_nir.c): SPIR-V -> NIR -> patches -> SPIR-V */
    struct wnir_device wnir;
    struct hash_table_u64 *face_table;    /* app pipeline -> struct wrapper_face_set */
@@ -336,6 +340,13 @@ struct wrapper_command_buffer {
    VkCullModeFlags emu_cull;
    VkFrontFace emu_front;
    bool emu_flip_y;
+   /* transform feedback of triangle strips (wrapper_emu.c) */
+   bool xfb_strip, xfb_active;
+   VkPrimitiveTopology xfb_topology;
+   bool ib_valid;              /* the application's index buffer, restored */
+   VkBuffer ib_buffer;
+   VkDeviceSize ib_offset, ib_size;
+   VkIndexType ib_type;
 };
 
 VK_DEFINE_HANDLE_CASTS(wrapper_command_buffer, vk.base, VkCommandBuffer,
@@ -571,6 +582,9 @@ struct wrapper_emu_rewrite {
    uint32_t n_cull, n_cull_dropped;       /* cull distance: geometry shader / ignored  */
    uint32_t n_fill;                       /* polygonMode LINE / POINT as geometry      */
    uint32_t n_depth_clamp, n_viewports;
+   /* transform feedback strip pipelines, registered after creation */
+   struct wrapper_strip_request { uint32_t index; VkPrimitiveTopology topology; } *strips;
+   uint32_t strip_count, strip_cap;
    /* pipelines that need face-culling variants (dynamic cull state) */
    struct wrapper_face_request *faces;
    uint32_t face_count, face_cap;
@@ -628,6 +642,15 @@ void wrapper_emu_create_face_variants(struct wrapper_device *device,
                                       const VkPipeline *pipelines);
 void wrapper_emu_destroy_face_variants(struct wrapper_device *device, VkPipeline pipeline,
                                        const VkAllocationCallbacks *alloc);
+/* the strip index buffers, while the driver device is still alive */
+void wrapper_emu_destroy_xfb_buffers(struct wrapper_device *device);
+void wrapper_emu_register_xfb_strips(struct wrapper_device *device,
+                                     struct wrapper_emu_rewrite *rw,
+                                     const VkPipeline *pipelines);
+/* true: the draw was done as an indexed list draw */
+bool wrapper_emu_draw_strip(struct wrapper_command_buffer *wcb, uint32_t vertexCount,
+                            uint32_t instanceCount, uint32_t firstVertex,
+                            uint32_t firstInstance);
 /* bind the variant the command buffer's dynamic state asks for */
 void wrapper_emu_face_apply(struct wrapper_command_buffer *wcb);
 

@@ -233,7 +233,7 @@
  * 2: every vertex and fragment shader goes through NIR (test mode, to find
  *    what the translation itself breaks).
  * WRAPPER_NIR=0 | 1 | 2 | all overrides it. */
-#define WRAPPER_CONFIG_NIR_MODE 2
+#define WRAPPER_CONFIG_NIR_MODE 0
 
 /* Where to write SPIR-V in, NIR and SPIR-V out, "" = no dumps. The directory
  * must be writable by the application. A non-empty WRAPPER_NIR_DUMP overrides

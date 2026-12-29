@@ -760,8 +760,12 @@ input_var_init(struct ntv_context *ctx, struct nir_variable *var)
 {
    SpvId var_type = get_glsl_type(ctx, var->type);
    SpvStorageClass sc = get_storage_class(var);
-   if (sc == SpvStorageClassPushConstant)
+   /* wntv: once per struct type (a UBO may share it) */
+   if (sc == SpvStorageClassPushConstant &&
+       !_mesa_set_search(ctx->block_types, var->type)) {
       spirv_builder_emit_decoration(&ctx->builder, var_type, SpvDecorationBlock);
+      _mesa_set_add(ctx->block_types, var->type);
+   }
    SpvId pointer_type = spirv_builder_type_pointer(&ctx->builder,
                                                    sc, var_type);
    SpvId var_id = spirv_builder_emit_var(&ctx->builder, pointer_type, sc);
@@ -4626,8 +4630,12 @@ nir_to_spirv(struct nir_shader *s, const struct zink_shader_info *sinfo, const s
    ctx.vars = _mesa_hash_table_create(ctx.mem_ctx, _mesa_hash_pointer,
                                       _mesa_key_pointer_equal);
 
+   /* wntv: push constants are loaded through derefs here, so the variable
+    * must be found by emit_deref_var (zink uses load_push_constant_zink and
+    * never registered it: a NULL lookup, the crash) */
    nir_foreach_variable_with_modes(var, s, nir_var_mem_push_const)
-      input_var_init(&ctx, var);
+      _mesa_hash_table_insert(ctx.vars, var,
+                              (void *)(intptr_t)input_var_init(&ctx, var));
 
    nir_foreach_shader_in_variable(var, s)
       emit_input(&ctx, var);

@@ -436,14 +436,17 @@ VKAPI_ATTR void VKAPI_CALL
 wrapper_CmdDrawIndirect(VkCommandBuffer commandBuffer, VkBuffer buffer,
                         VkDeviceSize offset, uint32_t drawCount, uint32_t stride)
 {
-   md_cmd(commandBuffer, MD_DRAW, buffer, offset, drawCount, stride);
+   VK_FROM_HANDLE(wrapper_command_buffer, wcb, commandBuffer);
+   WRAPPER_MV_REPLAY(wcb, md_cmd(commandBuffer, MD_DRAW, buffer, offset, drawCount, stride));
 }
 
 VKAPI_ATTR void VKAPI_CALL
 wrapper_CmdDrawIndexedIndirect(VkCommandBuffer commandBuffer, VkBuffer buffer,
                                VkDeviceSize offset, uint32_t drawCount, uint32_t stride)
 {
-   md_cmd(commandBuffer, MD_DRAW_INDEXED, buffer, offset, drawCount, stride);
+   VK_FROM_HANDLE(wrapper_command_buffer, wcb, commandBuffer);
+   WRAPPER_MV_REPLAY(wcb, md_cmd(commandBuffer, MD_DRAW_INDEXED, buffer, offset, drawCount,
+                                 stride));
 }
 
 /* ------------------------------------------------------- VK_EXT_multi_draw */
@@ -568,10 +571,10 @@ md_run_ext(struct wrapper_command_buffer *wcb, bool indexed, const void *entries
    (void)name;
 }
 
-VKAPI_ATTR void VKAPI_CALL
-wrapper_CmdDrawMultiEXT(VkCommandBuffer commandBuffer, uint32_t drawCount,
-                        const VkMultiDrawInfoEXT *pVertexInfo, uint32_t instanceCount,
-                        uint32_t firstInstance, uint32_t stride)
+static void
+md_multi_draw(VkCommandBuffer commandBuffer, uint32_t drawCount,
+              const VkMultiDrawInfoEXT *pVertexInfo, uint32_t instanceCount,
+              uint32_t firstInstance, uint32_t stride)
 {
    VK_FROM_HANDLE(wrapper_command_buffer, wcb, commandBuffer);
    uint32_t native_batch;
@@ -591,11 +594,11 @@ wrapper_CmdDrawMultiEXT(VkCommandBuffer commandBuffer, uint32_t drawCount,
                                                instanceCount, firstInstance, stride);
 }
 
-VKAPI_ATTR void VKAPI_CALL
-wrapper_CmdDrawMultiIndexedEXT(VkCommandBuffer commandBuffer, uint32_t drawCount,
-                               const VkMultiDrawIndexedInfoEXT *pIndexInfo,
-                               uint32_t instanceCount, uint32_t firstInstance,
-                               uint32_t stride, const int32_t *pVertexOffset)
+static void
+md_multi_draw_indexed(VkCommandBuffer commandBuffer, uint32_t drawCount,
+                      const VkMultiDrawIndexedInfoEXT *pIndexInfo,
+                      uint32_t instanceCount, uint32_t firstInstance,
+                      uint32_t stride, const int32_t *pVertexOffset)
 {
    VK_FROM_HANDLE(wrapper_command_buffer, wcb, commandBuffer);
    uint32_t native_batch;
@@ -612,6 +615,28 @@ wrapper_CmdDrawMultiIndexedEXT(VkCommandBuffer commandBuffer, uint32_t drawCount
    wcb->device->dispatch_table.CmdDrawMultiIndexedEXT(wcb->dispatch_handle, drawCount,
                                                       pIndexInfo, instanceCount,
                                                       firstInstance, stride, pVertexOffset);
+}
+
+VKAPI_ATTR void VKAPI_CALL
+wrapper_CmdDrawMultiEXT(VkCommandBuffer commandBuffer, uint32_t drawCount,
+                        const VkMultiDrawInfoEXT *pVertexInfo, uint32_t instanceCount,
+                        uint32_t firstInstance, uint32_t stride)
+{
+   VK_FROM_HANDLE(wrapper_command_buffer, wcb, commandBuffer);
+   WRAPPER_MV_REPLAY(wcb, md_multi_draw(commandBuffer, drawCount, pVertexInfo, instanceCount,
+                                        firstInstance, stride));
+}
+
+VKAPI_ATTR void VKAPI_CALL
+wrapper_CmdDrawMultiIndexedEXT(VkCommandBuffer commandBuffer, uint32_t drawCount,
+                               const VkMultiDrawIndexedInfoEXT *pIndexInfo,
+                               uint32_t instanceCount, uint32_t firstInstance,
+                               uint32_t stride, const int32_t *pVertexOffset)
+{
+   VK_FROM_HANDLE(wrapper_command_buffer, wcb, commandBuffer);
+   WRAPPER_MV_REPLAY(wcb, md_multi_draw_indexed(commandBuffer, drawCount, pIndexInfo,
+                                                instanceCount, firstInstance, stride,
+                                                pVertexOffset));
 }
 
 /* ----------------------------------------------------------------- policy */

@@ -87,19 +87,6 @@
 #include <stdlib.h>
 #include <string.h>
 
-/* NIR shader transformation forward declarations. */
-struct wrapper_device;
-struct stage_code;
-struct wrapper_emu_shader;
-struct wnir_patch;
-
-static bool
-nir_stage(struct wrapper_device *device, struct stage_code *sc,
-          const VkPipelineShaderStageCreateInfo *stage,
-          const struct wrapper_emu_shader *app,
-          const struct wnir_patch *patch);
-
-
 #if WRAPPER_CONFIG_MULTIVIEWPORT_ADVERTISED_MAX < 16
 #error "WRAPPER_CONFIG_MULTIVIEWPORT_ADVERTISED_MAX must be at least 16 (the Vulkan minimum when multiViewport is supported)"
 #endif
@@ -444,7 +431,8 @@ bool
 wrapper_emu_wants_shaders(const struct wrapper_device *device)
 {
    return device->emu.clip_distance || device->emu.cull_distance || device->emu.fill_mode ||
-          device->emu_xfb_strip || device->wnir.mode == WNIR_ALL;
+          device->emu_xfb_strip || device->emu.multi_viewport ||
+          device->wnir.mode == WNIR_ALL;
 }
 
 VkResult
@@ -498,6 +486,11 @@ wrapper_emu_init_device(struct wrapper_device *device)
       }
    }
 
+   if (device->emu.multi_viewport) {
+      list_inithead(&device->mv_list);
+      device->mv_table = _mesa_hash_table_u64_create(NULL);
+   }
+
    if (device->emu_xfb_strip) {
       list_inithead(&device->xfb_list);
       list_inithead(&device->xfb_indices);
@@ -526,6 +519,14 @@ shader_free(struct wrapper_emu_shader *s)
    free(s->code);
    free(s);
 }
+
+/* multiViewport: one pipeline per viewport (see that section) */
+struct wrapper_mv_set {
+   struct list_head link;
+   uint32_t count;
+   bool dyn_viewport, dyn_scissor;
+   VkPipeline pipeline[WRAPPER_MV_MAX];        /* [0]: the application's */
+};
 
 /* transform feedback strips (see that section) */
 struct wrapper_xfb_strip {
@@ -572,6 +573,14 @@ wrapper_emu_finish_device(struct wrapper_device *device)
       _mesa_hash_table_u64_destroy(device->face_table);
       device->face_table = NULL;
    }
+   if (device->mv_table) {
+      list_for_each_entry_safe(struct wrapper_mv_set, set, &device->mv_list, link) {
+         list_del(&set->link);
+         free(set);
+      }
+      _mesa_hash_table_u64_destroy(device->mv_table);
+      device->mv_table = NULL;
+   }
    if (device->xfb_table) {
       list_for_each_entry_safe(struct wrapper_xfb_strip, x, &device->xfb_list, link) {
          list_del(&x->link);
@@ -599,9 +608,14 @@ wrapper_emu_add_shader(struct wrapper_device *device, VkShaderModule module,
     * shader of the rewrite has to know about it (does it read gl_PrimitiveID).
     * Nothing else is worth keeping. */
    flags = wrapper_spv_scan(code, size_bytes);
+   /* the multiViewport passes need any pre-rasterization stage and the
+    * fragment shader */
    const bool keep_code = (flags & WSPV_SCAN_VERTEX) ||
                           ((flags & WSPV_SCAN_FRAGMENT) &&
-                           (device->emu.clip_distance || device->wnir.mode == WNIR_ALL));
+                           (device->emu.clip_distance || device->emu.multi_viewport ||
+                            device->wnir.mode == WNIR_ALL)) ||
+                          ((flags & (WSPV_SCAN_GEOMETRY | WSPV_SCAN_TESS)) &&
+                           device->emu.multi_viewport);
    if (!keep_code && !((flags & WSPV_SCAN_FRAGMENT) && device->emu_gs))
       return;
 
@@ -793,6 +807,8 @@ wrapper_emu_fixup_module(const struct wrapper_device *device, uint32_t **words, 
 static void *rw_alloc(struct wrapper_emu_rewrite *rw, size_t size);
 static struct wrapper_xfb_strip *find_xfb_strip(struct wrapper_device *device,
                                                 VkPipeline pipeline);
+static struct wrapper_mv_set *find_mv_set(struct wrapper_device *device,
+                                          VkPipeline pipeline);
 
 /* ------------------------------------------ face culling of polygonMode GS */
 
@@ -874,6 +890,7 @@ wrapper_CmdBindPipeline(VkCommandBuffer commandBuffer, VkPipelineBindPoint pipel
    if (pipelineBindPoint == VK_PIPELINE_BIND_POINT_GRAPHICS) {
       wcb->emu_pipeline = VK_NULL_HANDLE;
       wcb->xfb_strip = false;
+      wcb->mv_set = find_mv_set(device, pipeline);
 
       const struct wrapper_xfb_strip *x = find_xfb_strip(device, pipeline);
       if (x) {
@@ -1266,7 +1283,18 @@ wrapper_emu_destroy_face_variants(struct wrapper_device *device, VkPipeline pipe
 {
    struct wrapper_face_set *set;
    struct wrapper_xfb_strip *x = find_xfb_strip(device, pipeline);
+   struct wrapper_mv_set *mv = find_mv_set(device, pipeline);
 
+   if (mv) {
+      simple_mtx_lock(&device->shader_mutex);
+      _mesa_hash_table_u64_remove(device->mv_table, (uint64_t)pipeline);
+      list_del(&mv->link);
+      simple_mtx_unlock(&device->shader_mutex);
+      for (uint32_t p = 1; p < mv->count; p++)
+         device->dispatch_table.DestroyPipeline(device->dispatch_handle, mv->pipeline[p], alloc);
+      free(mv);
+      __atomic_fetch_sub(&device->mv_set_count, 1, __ATOMIC_RELAXED);
+   }
    if (x) {
       simple_mtx_lock(&device->shader_mutex);
       _mesa_hash_table_u64_remove(device->xfb_table, (uint64_t)pipeline);
@@ -1735,7 +1763,6 @@ rewrite_shaders(struct wrapper_device *device, struct wrapper_emu_rewrite *rw,
             if (loc + vi.clip_count > budget) {
                EMU_LOG_ONCE("clip distance: no room for %u more varyings (%u used, %u available), "
                             "the clip planes are ignored", vi.clip_count, loc, budget);
-
             } else if (nir_stage(device, &vsc, &info->pStages[vs], vss,
                                  &(struct wnir_patch){ .clip_vs = true, .location = loc }) &&
                        nir_stage(device, &fsc, &info->pStages[fs], fss,
@@ -2089,6 +2116,258 @@ nir_all_stages(struct wrapper_device *device, struct wrapper_emu_rewrite *rw,
       info->pStages = stages;
 }
 
+/* ------------------------------------------------------- multiViewport */
+
+/*
+ * The driver has one viewport. A pipeline whose last pre-rasterization stage
+ * writes gl_ViewportIndex becomes one pipeline per viewport: pass i has
+ * viewport i as its only viewport and a shader that keeps only the primitives
+ * of viewport i (wrapper_spv_viewport_pass). Every draw is replayed once per
+ * pass (WRAPPER_MV_REPLAY).
+ */
+struct wrapper_mv_request {
+   uint32_t index, count;
+   int stage, fs;                              /* stage indices, fs < 0: none */
+   VkShaderModule pre[WRAPPER_MV_MAX], frag[WRAPPER_MV_MAX];
+   const VkPipelineViewportStateCreateInfo *app_viewport;
+   bool dyn_viewport, dyn_scissor;
+};
+
+static bool
+mv_module(struct wrapper_device *device, struct wrapper_emu_rewrite *rw,
+          const struct wrapper_emu_shader *app, uint32_t model, const char *entry,
+          uint32_t pass, VkShaderModule *module)
+{
+   uint32_t *code = NULL;
+   size_t size = 0;
+   bool ok;
+
+   if (!wrapper_spv_viewport_pass(app->code, app->size, model, entry, pass, &code, &size))
+      return false;
+   ok = rw_make_module(device, rw, "viewport", code, size, module);
+   wrapper_spv_free(code);
+   return ok;
+}
+
+static void
+mv_prepare(struct wrapper_device *device, struct wrapper_emu_rewrite *rw,
+           VkGraphicsPipelineCreateInfo *info, uint32_t index)
+{
+   const VkPipelineViewportStateCreateInfo *vp = info->pViewportState;
+   const struct wrapper_emu_shader *app, *app_fs = NULL;
+   int stage = -1, fs = -1;
+   uint32_t model = WSPV_VERTEX;
+
+   if (!device->mv_table || !vp || vp->viewportCount < 2 ||
+       vp->viewportCount > WRAPPER_MV_MAX ||
+       has_dynamic_state(info, VK_DYNAMIC_STATE_VIEWPORT_WITH_COUNT))
+      return;
+
+   /* the last pre-rasterization stage: GS, else TES, else VS */
+   const VkShaderStageFlagBits order[] = {
+      VK_SHADER_STAGE_GEOMETRY_BIT, VK_SHADER_STAGE_TESSELLATION_EVALUATION_BIT,
+      VK_SHADER_STAGE_VERTEX_BIT,
+   };
+   const uint32_t models[] = { WSPV_GEOMETRY, 2 /* TessellationEvaluation */, WSPV_VERTEX };
+   for (uint32_t k = 0; k < 3 && stage < 0; k++) {
+      for (uint32_t i = 0; i < info->stageCount; i++) {
+         if (info->pStages[i].stage == order[k]) {
+            stage = i;
+            model = models[k];
+         }
+      }
+   }
+   for (uint32_t i = 0; i < info->stageCount; i++)
+      if (info->pStages[i].stage == VK_SHADER_STAGE_FRAGMENT_BIT)
+         fs = i;
+   if (stage < 0 || info->pStages[stage].module == VK_NULL_HANDLE)
+      return;
+   app = shader_lookup(device, info->pStages[stage].module);
+   if (!app || !app->code)
+      return;
+   if (fs >= 0 && info->pStages[fs].module != VK_NULL_HANDLE)
+      app_fs = shader_lookup(device, info->pStages[fs].module);
+
+   struct wrapper_mv_request req = {
+      .index = index,
+      .count = vp->viewportCount,
+      .stage = stage,
+      .fs = fs,
+      .app_viewport = vp,
+      .dyn_viewport = has_dynamic_state(info, VK_DYNAMIC_STATE_VIEWPORT),
+      .dyn_scissor = has_dynamic_state(info, VK_DYNAMIC_STATE_SCISSOR),
+   };
+   for (uint32_t p = 0; p < req.count; p++) {
+      if (!mv_module(device, rw, app, model, info->pStages[stage].pName, p, &req.pre[p]))
+         return;                 /* writes no gl_ViewportIndex: viewport 0 only */
+      if (app_fs && app_fs->code)
+         mv_module(device, rw, app_fs, WSPV_FRAGMENT, info->pStages[fs].pName, p,
+                   &req.frag[p]);    /* only if it reads gl_ViewportIndex */
+   }
+
+   VkPipelineShaderStageCreateInfo *stages =
+      rw_alloc(rw, info->stageCount * sizeof(*stages));
+   VkPipelineViewportStateCreateInfo *one = rw_alloc(rw, sizeof(*one));
+   if (!stages || !one)
+      return;
+   if (rw->mv_count == rw->mv_cap) {
+      const uint32_t cap = rw->mv_cap ? rw->mv_cap * 2 : 4;
+      struct wrapper_mv_request *r = realloc(rw->mvs, cap * sizeof(*r));
+      if (!r)
+         return;
+      rw->mvs = r;
+      rw->mv_cap = cap;
+   }
+   memcpy(stages, info->pStages, info->stageCount * sizeof(*stages));
+   stages[stage].module = req.pre[0];
+   if (fs >= 0 && req.frag[0] != VK_NULL_HANDLE)
+      stages[fs].module = req.frag[0];
+   *one = *vp;
+   one->viewportCount = 1;
+   one->scissorCount = MIN2(vp->scissorCount, 1);
+   info->pStages = stages;
+   info->pViewportState = one;
+   rw->mvs[rw->mv_count++] = req;
+   EMU_LOG_FIRST(8, "multiViewport: %u passes per draw", req.count);
+}
+
+void
+wrapper_emu_create_mv_variants(struct wrapper_device *device, struct wrapper_emu_rewrite *rw,
+                               VkPipelineCache cache,
+                               const VkGraphicsPipelineCreateInfo *native_infos,
+                               const VkAllocationCallbacks *alloc,
+                               const VkPipeline *pipelines)
+{
+   for (uint32_t r = 0; r < rw->mv_count; r++) {
+      const struct wrapper_mv_request *req = &rw->mvs[r];
+      const VkGraphicsPipelineCreateInfo *base = &native_infos[req->index];
+      const VkPipelineViewportStateCreateInfo *app = req->app_viewport;
+      const VkPipeline handle = pipelines[req->index];
+      VkPipelineShaderStageCreateInfo *stages;
+      struct wrapper_mv_set *set;
+      uint32_t p;
+
+      if (handle == VK_NULL_HANDLE || !base->pViewportState)
+         continue;
+      set = calloc(1, sizeof(*set));
+      stages = malloc(base->stageCount * sizeof(*stages));
+      if (!set || !stages) {
+         free(set);
+         free(stages);
+         continue;
+      }
+      set->count = req->count;
+      set->dyn_viewport = req->dyn_viewport;
+      set->dyn_scissor = req->dyn_scissor;
+      set->pipeline[0] = handle;
+
+      for (p = 1; p < req->count; p++) {
+         VkGraphicsPipelineCreateInfo ci = *base;
+         VkPipelineViewportStateCreateInfo one = *base->pViewportState;
+
+         memcpy(stages, base->pStages, base->stageCount * sizeof(*stages));
+         stages[req->stage].module = req->pre[p];
+         if (req->fs >= 0 && req->frag[p] != VK_NULL_HANDLE)
+            stages[req->fs].module = req->frag[p];
+         one.pViewports = app->pViewports && !req->dyn_viewport ? &app->pViewports[p] : NULL;
+         one.pScissors = app->pScissors && !req->dyn_scissor && p < app->scissorCount
+                            ? &app->pScissors[p] : NULL;
+         ci.pStages = stages;
+         ci.pViewportState = &one;
+         ci.flags &= ~VK_PIPELINE_CREATE_DERIVATIVE_BIT;
+         ci.basePipelineHandle = VK_NULL_HANDLE;
+         ci.basePipelineIndex = -1;
+         if (device->dispatch_table.CreateGraphicsPipelines(device->dispatch_handle, cache, 1,
+                                                            &ci, alloc,
+                                                            &set->pipeline[p]) != VK_SUCCESS)
+            break;
+      }
+      free(stages);
+      if (p < req->count) {
+         WRAPPER_LOG(error, "multiViewport: pass %u could not be created", p);
+         for (uint32_t q = 1; q < p; q++)
+            device->dispatch_table.DestroyPipeline(device->dispatch_handle, set->pipeline[q],
+                                                   alloc);
+         set->count = 1;                        /* viewport 0 only */
+      }
+      simple_mtx_lock(&device->shader_mutex);
+      _mesa_hash_table_u64_insert(device->mv_table, (uint64_t)handle, set);
+      list_add(&set->link, &device->mv_list);
+      simple_mtx_unlock(&device->shader_mutex);
+      __atomic_fetch_add(&device->mv_set_count, 1, __ATOMIC_RELAXED);
+   }
+}
+
+static struct wrapper_mv_set *
+find_mv_set(struct wrapper_device *device, VkPipeline pipeline)
+{
+   struct wrapper_mv_set *set;
+
+   if (!device->mv_table || !__atomic_load_n(&device->mv_set_count, __ATOMIC_RELAXED))
+      return NULL;
+   simple_mtx_lock(&device->shader_mutex);
+   set = _mesa_hash_table_u64_search(device->mv_table, (uint64_t)pipeline);
+   simple_mtx_unlock(&device->shader_mutex);
+   return set;
+}
+
+uint32_t
+wrapper_emu_mv_passes(const struct wrapper_command_buffer *wcb)
+{
+   return wcb->mv_set && wcb->mv_set->count > 1 ? wcb->mv_set->count : 0;
+}
+
+/* viewport i as viewport 0 (dynamic state) */
+static void
+mv_set_dynamic(struct wrapper_command_buffer *wcb, uint32_t i)
+{
+   const struct vk_device_dispatch_table *dt = &wcb->device->dispatch_table;
+
+   if (wcb->mv_set->dyn_viewport)
+      dt->CmdSetViewport(wcb->dispatch_handle, 0, 1, &wcb->mv_vp[i]);
+   if (wcb->mv_set->dyn_scissor)
+      dt->CmdSetScissor(wcb->dispatch_handle, 0, 1, &wcb->mv_sc[i]);
+}
+
+void
+wrapper_emu_mv_pass(struct wrapper_command_buffer *wcb, uint32_t pass)
+{
+   wcb->device->dispatch_table.CmdBindPipeline(wcb->dispatch_handle,
+                                               VK_PIPELINE_BIND_POINT_GRAPHICS,
+                                               wcb->mv_set->pipeline[pass]);
+   mv_set_dynamic(wcb, pass);
+}
+
+void
+wrapper_emu_mv_end(struct wrapper_command_buffer *wcb)
+{
+   wrapper_emu_mv_pass(wcb, 0);      /* the state the application expects */
+}
+
+VKAPI_ATTR void VKAPI_CALL
+wrapper_CmdDrawIndirectCount(VkCommandBuffer commandBuffer, VkBuffer buffer,
+                             VkDeviceSize offset, VkBuffer countBuffer,
+                             VkDeviceSize countBufferOffset, uint32_t maxDrawCount,
+                             uint32_t stride)
+{
+   VK_FROM_HANDLE(wrapper_command_buffer, wcb, commandBuffer);
+   WRAPPER_MV_REPLAY(wcb, wcb->device->dispatch_table.CmdDrawIndirectCount(
+      wcb->dispatch_handle, buffer, offset, countBuffer, countBufferOffset, maxDrawCount,
+      stride));
+}
+
+VKAPI_ATTR void VKAPI_CALL
+wrapper_CmdDrawIndexedIndirectCount(VkCommandBuffer commandBuffer, VkBuffer buffer,
+                                    VkDeviceSize offset, VkBuffer countBuffer,
+                                    VkDeviceSize countBufferOffset, uint32_t maxDrawCount,
+                                    uint32_t stride)
+{
+   VK_FROM_HANDLE(wrapper_command_buffer, wcb, commandBuffer);
+   WRAPPER_MV_REPLAY(wcb, wcb->device->dispatch_table.CmdDrawIndexedIndirectCount(
+      wcb->dispatch_handle, buffer, offset, countBuffer, countBufferOffset, maxDrawCount,
+      stride));
+}
+
 /* Does this create info need anything from the emulation layer at all? */
 static bool
 info_needs_rewrite(const struct wrapper_device *device, const VkGraphicsPipelineCreateInfo *info)
@@ -2134,6 +2413,8 @@ wrapper_emu_rewrite_graphics(struct wrapper_device *device, uint32_t count,
       const uint32_t fills = rw->n_fill;
 
       rewrite_shaders(device, rw, &info, mode, i);
+      if (emu->multi_viewport)
+         mv_prepare(device, rw, &info, i);
       if (device->wnir.mode == WNIR_ALL)
          nir_all_stages(device, rw, &info);
       /* only the polygonMode geometry shader (not the XFB one) allows FILL */
@@ -2180,6 +2461,7 @@ wrapper_emu_rewrite_free(struct wrapper_device *device, struct wrapper_emu_rewri
    free(rw->infos);
    free(rw->faces);
    free(rw->strips);
+   free(rw->mvs);
    memset(rw, 0, sizeof(*rw));
 }
 
@@ -2204,6 +2486,9 @@ wrapper_CmdSetViewport(VkCommandBuffer commandBuffer, uint32_t firstViewport,
 
    if (firstViewport == 0 && viewportCount > 0 && pViewports)
       wcb->emu_flip_y = pViewports[0].height < 0.0f;
+   for (uint32_t i = 0; pViewports && i < viewportCount &&
+                        firstViewport + i < WRAPPER_MV_MAX; i++)
+      wcb->mv_vp[firstViewport + i] = pViewports[i];
    if (device->emu.multi_viewport) {
       if (firstViewport != 0 || viewportCount == 0)
          return;
@@ -2221,6 +2506,9 @@ wrapper_CmdSetScissor(VkCommandBuffer commandBuffer, uint32_t firstScissor,
    VK_FROM_HANDLE(wrapper_command_buffer, wcb, commandBuffer);
    struct wrapper_device *device = wcb->device;
 
+   for (uint32_t i = 0; pScissors && i < scissorCount &&
+                        firstScissor + i < WRAPPER_MV_MAX; i++)
+      wcb->mv_sc[firstScissor + i] = pScissors[i];
    if (device->emu.multi_viewport) {
       if (firstScissor != 0 || scissorCount == 0)
          return;

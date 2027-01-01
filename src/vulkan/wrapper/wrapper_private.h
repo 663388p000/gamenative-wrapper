@@ -2,6 +2,9 @@
 #define __WRAPPER_PRIVATE_H
 
 #include "wrapper_nir.h"
+
+/* viewports the multiViewport emulation can replay */
+#define WRAPPER_MV_MAX 16
 #include "vulkan/runtime/vk_instance.h"
 #include "vulkan/runtime/vk_physical_device.h"
 #include "vulkan/runtime/vk_device.h"
@@ -301,6 +304,9 @@ struct wrapper_device {
    bool emu_depth_clip;
    bool emu_gs;
    bool emu_gs_point_size;
+   struct hash_table_u64 *mv_table;      /* app pipeline -> struct wrapper_mv_set */
+   struct list_head mv_list;
+   uint32_t mv_set_count;                /* atomic */
    /* transform feedback of triangle strips: indexed list draws (see
     * wrapper_emu.c), WRAPPER_XFB_STRIP_FIX=0 turns it off */
    bool emu_xfb_strip;
@@ -340,6 +346,11 @@ struct wrapper_command_buffer {
    VkCullModeFlags emu_cull;
    VkFrontFace emu_front;
    bool emu_flip_y;
+   /* multiViewport passes of the bound pipeline, and the application's
+    * viewports / scissors for them */
+   const struct wrapper_mv_set *mv_set;
+   VkViewport mv_vp[WRAPPER_MV_MAX];
+   VkRect2D mv_sc[WRAPPER_MV_MAX];
    /* transform feedback of triangle strips (wrapper_emu.c) */
    bool xfb_strip, xfb_active;
    VkPrimitiveTopology xfb_topology;
@@ -582,6 +593,9 @@ struct wrapper_emu_rewrite {
    uint32_t n_cull, n_cull_dropped;       /* cull distance: geometry shader / ignored  */
    uint32_t n_fill;                       /* polygonMode LINE / POINT as geometry      */
    uint32_t n_depth_clamp, n_viewports;
+   /* multiViewport pipelines: passes 1.. are created after the driver */
+   struct wrapper_mv_request *mvs;
+   uint32_t mv_count, mv_cap;
    /* transform feedback strip pipelines, registered after creation */
    struct wrapper_strip_request { uint32_t index; VkPrimitiveTopology topology; } *strips;
    uint32_t strip_count, strip_cap;
@@ -653,6 +667,30 @@ bool wrapper_emu_draw_strip(struct wrapper_command_buffer *wcb, uint32_t vertexC
                             uint32_t firstInstance);
 /* bind the variant the command buffer's dynamic state asks for */
 void wrapper_emu_face_apply(struct wrapper_command_buffer *wcb);
+
+/* multiViewport: the draw replayed once per viewport (wrapper_emu.c) */
+void wrapper_emu_create_mv_variants(struct wrapper_device *device,
+                                    struct wrapper_emu_rewrite *rw,
+                                    VkPipelineCache cache,
+                                    const VkGraphicsPipelineCreateInfo *native_infos,
+                                    const VkAllocationCallbacks *alloc,
+                                    const VkPipeline *pipelines);
+uint32_t wrapper_emu_mv_passes(const struct wrapper_command_buffer *wcb);
+void wrapper_emu_mv_pass(struct wrapper_command_buffer *wcb, uint32_t pass);
+void wrapper_emu_mv_end(struct wrapper_command_buffer *wcb);
+
+#define WRAPPER_MV_REPLAY(wcb, ...) do {                                   \
+   const uint32_t mv_n_ = wrapper_emu_mv_passes(wcb);                      \
+   if (mv_n_) {                                                            \
+      for (uint32_t mv_p_ = 0; mv_p_ < mv_n_; mv_p_++) {                   \
+         wrapper_emu_mv_pass(wcb, mv_p_);                                  \
+         __VA_ARGS__;                                                      \
+      }                                                                    \
+      wrapper_emu_mv_end(wcb);                                             \
+   } else {                                                                \
+      __VA_ARGS__;                                                         \
+   }                                                                       \
+} while (0)
 
 /* SPIR-V changes every module bound for the driver needs (drops what the GPU
  * can not compile, translates SPV_EXT_shader_viewport_index_layer, ...).

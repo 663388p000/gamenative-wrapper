@@ -3579,6 +3579,7 @@ wrapper_BeginCommandBuffer(VkCommandBuffer commandBuffer,
    wcb->emu_front = VK_FRONT_FACE_COUNTER_CLOCKWISE;
    wcb->emu_flip_y = false;
    wcb->xfb_strip = wcb->xfb_active = wcb->ib_valid = false;
+   wcb->mv_set = NULL;
    VkResult begin_result =
       wcb->device->dispatch_table.BeginCommandBuffer(wcb->dispatch_handle,
                                                      pBeginInfo);
@@ -4199,6 +4200,8 @@ wrapper_CreateGraphicsPipelines(VkDevice _device, VkPipelineCache pipelineCache,
       wrapper_emu_create_face_variants(device, &rewrite, pipelineCache, native_infos,
                                        pAllocator, pPipelines);
       wrapper_emu_register_xfb_strips(device, &rewrite, pPipelines);
+      wrapper_emu_create_mv_variants(device, &rewrite, pipelineCache, native_infos,
+                                     pAllocator, pPipelines);
    }
    wrapper_emu_rewrite_free(device, &rewrite);       /* safe when nothing was rewritten */
 #endif
@@ -4265,8 +4268,8 @@ wrapper_CmdDraw(VkCommandBuffer commandBuffer, uint32_t vertexCount,
    VK_FROM_HANDLE(wrapper_command_buffer, wcb, commandBuffer);
    if (wrapper_emu_draw_strip(wcb, vertexCount, instanceCount, firstVertex, firstInstance))
       return;
-   wcb->device->dispatch_table.CmdDraw(wcb->dispatch_handle, vertexCount,
-                                       instanceCount, firstVertex, firstInstance);
+   WRAPPER_MV_REPLAY(wcb, wcb->device->dispatch_table.CmdDraw(
+      wcb->dispatch_handle, vertexCount, instanceCount, firstVertex, firstInstance));
 }
 
 VKAPI_ATTR void VKAPI_CALL
@@ -4275,9 +4278,9 @@ wrapper_CmdDrawIndexed(VkCommandBuffer commandBuffer, uint32_t indexCount,
                        int32_t vertexOffset, uint32_t firstInstance)
 {
    VK_FROM_HANDLE(wrapper_command_buffer, wcb, commandBuffer);
-   wcb->device->dispatch_table.CmdDrawIndexed(
+   WRAPPER_MV_REPLAY(wcb, wcb->device->dispatch_table.CmdDrawIndexed(
       wcb->dispatch_handle, indexCount, instanceCount, firstIndex,
-      vertexOffset, firstInstance);
+      vertexOffset, firstInstance));
 }
 
 VKAPI_ATTR VkResult VKAPI_CALL

@@ -161,6 +161,13 @@ bool wrapper_spv_export_cull_vs(const uint32_t *code, size_t size_bytes,
                                 const char *entry, uint32_t location,
                                 uint32_t **out, size_t *out_size_bytes);
 
+/* The multiViewport emulation's module for draw pass `pass` (model: a
+ * WSPV_* execution model). false: the stage does not write (fragment: read)
+ * gl_ViewportIndex, or it can't be transformed. */
+bool wrapper_spv_viewport_pass(const uint32_t *code, size_t size_bytes, uint32_t model,
+                               const char *entry, uint32_t pass, uint32_t **out,
+                               size_t *out_size_bytes);
+
 bool wrapper_spv_make_gs(const uint32_t *code, size_t size_bytes,
                          const char *vs_entry,
                          const struct wrapper_spv_gs_params *params,

@@ -1565,6 +1565,157 @@ strip_xfb_vs(Module &m, const char *name)
    return true;
 }
 
+/* ------------------------------------------------- multiViewport passes */
+
+enum : uint32_t {
+   BiPositionV = 0, BiViewportIndexV = 10,
+   OpConstantCompositeV_ = 44, OpCopyMemoryV_ = 63, OpSelectV_ = 169, OpINotEqualV_ = 171,
+   OpEmitVertexV_ = 218, OpEmitStreamVertexV_ = 220,
+   CapMultiViewportV = 57, CapShaderViewportIndexV = 70,
+};
+
+/*
+ * One pass of the multiViewport emulation: the draw is replayed once per
+ * viewport with that viewport as viewport 0, and this module keeps only the
+ * primitives of viewport `pass`. A pre-rasterization stage keeps its
+ * gl_ViewportIndex in a private variable and, before every output vertex,
+ * moves the position of another viewport's vertex outside the clip volume.
+ * A fragment shader reading gl_ViewportIndex gets the constant `pass`.
+ */
+static bool
+viewport_pass(Module &m, uint32_t model, const char *name, uint32_t pass)
+{
+   Entry e;
+   if (!m.find_entry(model, name, e))
+      return false;
+   const bool fs = model == WSPV_FRAGMENT;
+   const uint32_t want_storage = fs ? StInput : StOutput;
+
+   uint32_t vp = 0, vp_type = 0, pos = 0, pos_member = UINT32_MAX, pos_type = 0;
+   for (const Inst &in : m.v) {
+      VarInfo vi;
+      if (in.op != OpVariable_ || in.w.size() < 3 || !m.var_info(in.w[1], vi) ||
+          vi.storage != want_storage)
+         continue;
+      uint32_t bi;
+      if (m.decor(vi.id, DecBuiltIn, &bi)) {
+         if (bi == BiViewportIndexV) {
+            vp = vi.id;
+            vp_type = vi.pointee;
+         } else if (!fs && bi == BiPositionV) {
+            pos = vi.id;
+            pos_type = vi.pointee;
+         }
+         continue;
+      }
+      const Inst *t = m.def(vi.pointee);
+      if (!fs && t && t->op == OpTypeStruct_)
+         for (uint32_t k = 0; k + 1 < t->w.size(); k++)
+            if (m.member_decor(vi.pointee, k, DecBuiltIn, &bi) && bi == BiPositionV) {
+               pos = vi.id;
+               pos_member = k;
+               pos_type = t->w[1 + k];
+            }
+   }
+   if (!vp || (!fs && !pos))
+      return false;
+   const Inst *vt = m.def(vp_type);
+   if (!vt || vt->op != OpTypeInt_)
+      return false;
+
+   Pending P(m);
+   const uint32_t pass_const = P.constant(vp_type, pass);
+   const uint32_t zero = P.constant(vp_type, 0);
+   const uint32_t priv_ptr = P.ptr(StPrivate, vp_type);
+   const uint32_t priv = m.new_id();
+   P.list.push_back(Inst(OpVariable_, {priv_ptr, priv, StPrivate, fs ? pass_const : zero}));
+
+   uint32_t B = 0, BV4 = 0, outside = 0, out_ptr = 0, member_const = 0;
+   if (!fs) {
+      B = P.type_bool();
+      BV4 = P.find(OpTypeVector_, {B, 4});
+      if (!BV4) {
+         BV4 = m.new_id();
+         P.list.push_back(Inst(OpTypeVector_, {BV4, B, 4}));
+      }
+      const uint32_t m3 = P.const_f32(-3.0f), z = P.const_f32(0.0f), one = P.const_f32(1.0f);
+      outside = m.new_id();
+      P.list.push_back(Inst(OpConstantCompositeV_, {pos_type, outside, m3, m3, z, one}));
+      if (pos_member != UINT32_MAX) {
+         out_ptr = P.ptr(StOutput, pos_type);
+         member_const = P.constant(P.type_u32(), pos_member);
+      }
+   }
+   if (m.id_exhausted || !P.commit())
+      return false;
+
+   const bool gs = model == WSPV_GEOMETRY;
+   /* the VS / TES extension capability also covers gl_Layer: keep it then */
+   bool writes_layer = false;
+   for (const Inst &in : m.v)
+      writes_layer |= (in.op == OpDecorate_ && in.w.size() >= 3 &&
+                       in.w[1] == DecBuiltIn && in.w[2] == 9) ||
+                      (in.op == OpMemberDecorate_ && in.w.size() >= 4 &&
+                       in.w[2] == DecBuiltIn && in.w[3] == 9);
+   std::vector<Inst> nv;
+   nv.reserve(m.v.size() + 64);
+   bool in_entry = false;
+   for (Inst &in : m.v) {
+      /* the old variable and everything said about it goes */
+      if (in.op == OpVariable_ && in.w.size() >= 2 && in.w[1] == vp)
+         continue;
+      if ((in.op == OpDecorate_ || in.op == OpName_) && !in.w.empty() && in.w[0] == vp)
+         continue;
+      if (in.op == OpCapability_ && !in.w.empty() &&
+          (in.w[0] == CapMultiViewportV || in.w[0] == CapShaderViewportIndexV ||
+           (!writes_layer && in.w[0] == 5254 /* ShaderViewportIndexLayerEXT */)))
+         continue;
+      if (in.op == OpFunction_ && in.w.size() >= 2)
+         in_entry = in.w[1] == e.func;
+      if (in.op == OpLoad_ && in.w.size() >= 3 && in.w[2] == vp)
+         in.w[2] = priv;
+      else if (in.op == OpStore_ && !in.w.empty() && in.w[0] == vp)
+         in.w[0] = priv;
+      else if (in.op == OpCopyMemoryV_ && in.w.size() >= 2) {
+         if (in.w[0] == vp) in.w[0] = priv;
+         if (in.w[1] == vp) in.w[1] = priv;
+      }
+
+      const bool emit_point = !fs && (gs ? (in.op == OpEmitVertexV_ ||
+                                            in.op == OpEmitStreamVertexV_)
+                                         : (in_entry && in.op == OpReturnW_));
+      if (emit_point) {
+         const uint32_t cur = m.new_id(), ne = m.new_id(), ne4 = m.new_id();
+         const uint32_t old = m.new_id(), sel = m.new_id();
+         uint32_t ptr = pos;
+         nv.push_back(Inst(OpLoad_, {vp_type, cur, priv}));
+         nv.push_back(Inst(OpINotEqualV_, {B, ne, cur, pass_const}));
+         nv.push_back(Inst(OpCompositeConstruct_, {BV4, ne4, ne, ne, ne, ne}));
+         if (pos_member != UINT32_MAX) {
+            ptr = m.new_id();
+            nv.push_back(Inst(OpAccessChain_, {out_ptr, ptr, pos, member_const}));
+         }
+         nv.push_back(Inst(OpLoad_, {pos_type, old, ptr}));
+         nv.push_back(Inst(OpSelectV_, {pos_type, sel, ne4, outside, old}));
+         nv.push_back(Inst(OpStore_, {ptr, sel}));
+      }
+      nv.push_back(in);
+   }
+   if (m.id_exhausted)
+      return false;
+   m.v.swap(nv);
+   m.index();
+
+   if (!m.find_entry(model, name, e))
+      return false;
+   std::vector<uint32_t> &ew = m.v[e.inst].w;
+   ew.erase(std::remove(ew.begin() + e.iface, ew.end(), vp), ew.end());
+   if (m.hdr[1] >= 0x00010400)
+      ew.push_back(priv);
+   m.index();
+   return true;
+}
+
 /* ------------------------------------------------------------ FS lowering */
 
 static bool
@@ -3290,6 +3441,19 @@ wrapper_spv_export_cull_vs(const uint32_t *code, size_t size_bytes, const char *
       return false;
    Module m;
    if (!m.parse(code, size_bytes / 4) || !export_cull_vs(m, entry, location))
+      return false;
+   return emit(m, out, out_size_bytes);
+}
+
+extern "C" bool
+wrapper_spv_viewport_pass(const uint32_t *code, size_t size_bytes, uint32_t model,
+                          const char *entry, uint32_t pass, uint32_t **out,
+                          size_t *out_size_bytes)
+{
+   if (!code || !entry || !out || (size_bytes & 3))
+      return false;
+   Module m;
+   if (!m.parse(code, size_bytes / 4) || !viewport_pass(m, model, entry, pass))
       return false;
    return emit(m, out, out_size_bytes);
 }
